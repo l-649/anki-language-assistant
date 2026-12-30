@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+{% from "reading_result.html" import reading_result with context %}
+
+{% block title %}图片识别 · {{ app_name }}{% endblock %}
+
+{% block scripts %}
+  <script src="{{ static_url('library_dialog.js') }}" defer></script>
+  <script src="{{ static_url('image.js') }}" defer></script>
+{% endblock %}
+
+{% block body_attrs %}data-deepseek-ready="{{ 'true' if deepseek_ready else 'false' }}" data-max-image-mb="{{ max_image_mb }}" data-max-images="{{ max_images }}"{% endblock %}
+
+{% block content %}
+  <div class="page-head">
+    <div class="page-title">
+      <h1>图片识别</h1>
+      <p>识别图片中的{{ material_label }}，整理为可标词的学习材料。</p>
+    </div>
+  </div>
+
+  <div class="workbench">
+    <aside class="sidebar" aria-label="图片来源">
+      <section class="panel source-panel">
+        <div class="panel-head-inline">
+          <h2>图片来源</h2>
+          <button id="image-clear-all" class="link-button" type="button" hidden>清空列表</button>
+        </div>
+
+        <form id="image-form" class="source-form">
+          <div class="field-block">
+            <label for="image-files">选择或粘贴{{ material_label }}图片</label>
+            <div id="image-dropzone-wrap" class="file-picker-wrap">
+              <input
+                id="image-files"
+                class="file-input-hidden"
+                name="images"
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif,.png,.jpg,.jpeg,.webp,.gif"
+                multiple
+              >
+              <label id="image-dropzone" class="dropzone" for="image-files">
+                <div class="dropzone-content">
+                  <svg class="dropzone-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="4.5" width="18" height="15" rx="2.5"></rect>
+                    <circle cx="8.5" cy="9.5" r="1.5" fill="currentColor" stroke="none"></circle>
+                    <path d="m5.5 17 4.5-4.5a1.2 1.2 0 0 1 1.7 0l2.3 2.3 2-2a1.2 1.2 0 0 1 1.7 0L19 14.2"></path>
+                  </svg>
+                  <span class="dropzone-title">点击、拖拽图片，或按 <code>Ctrl+V</code> 粘贴截图</span>
+                  <span class="dropzone-meta">支持 PNG、JPG、WebP、GIF；最多 {{ max_images }} 张，单张 {{ max_image_mb }} MB 以内</span>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <ul id="image-queue" class="image-queue" aria-label="已选图片列表" hidden></ul>
+
+          <div class="field-block">
+            <label for="image-doc-title">文档标题 <span class="optional">可选</span></label>
+            <input id="image-doc-title" type="text" maxlength="100">
+          </div>
+
+          <label class="check-label image-option-check">
+            <input id="image-english-only" type="checkbox" checked>
+            <span>仅提取{{ material_label }}正文（忽略中文注释与界面杂项）</span>
+          </label>
+
+          <div class="submit-row">
+            <button id="image-start" class="button primary wide" type="submit" disabled>识别{{ material_label }}</button>
+            <button id="image-cancel" class="button subtle" type="button" hidden>取消</button>
+          </div>
+
+          {% if not deepseek_ready %}
+            <p class="status error">图片识别需要配置 <code>DEEPSEEK_API_KEY</code>，请在根目录 <code>.env</code> 中配置后重启应用。</p>
+          {% endif %}
+        </form>
+      </section>
+    </aside>
+
+    <div class="workspace">
+      <section class="panel" aria-labelledby="image-status-title">
+        <div class="section-head">
+          <div>
+            <h2 id="image-status-title">识别状态</h2>
+            <p id="image-job-meta" class="section-meta" hidden></p>
+          </div>
+          <span id="image-count-badge" class="count-tag" hidden>0 张图片</span>
+        </div>
+
+        <p id="image-status" class="status" role="status">请上传或粘贴包含{{ material_label }}的图片。</p>
+
+        <div id="image-progress-wrap" class="progress-wrap" hidden>
+          <div class="progress-head">
+            <span id="image-progress-label" class="field-help">识别中…</span>
+            <span id="image-progress-pct" class="count-tag"></span>
+          </div>
+          <progress id="image-progress" class="video-progress" aria-label="图片识别进度"></progress>
+        </div>
+      </section>
+
+      {{ reading_result("image", url_for("anki_page"), language=learning_language) }}
+    </div>
+  </div>
+  {% include 'library_dialog.html' %}
+{% endblock %}

@@ -1,0 +1,72 @@
+{% macro reading_result(prefix, anki_url, heading="学习材料", language="en") %}
+  <section id="{{ prefix }}-result" class="panel" aria-labelledby="{{ prefix }}-result-title" hidden>
+    {% if prefix != "import" %}
+      <div class="section-head">
+        <div>
+          <h2 id="{{ prefix }}-result-title">{{ heading }}</h2>
+          <p id="{{ prefix }}-result-meta" class="section-meta"></p>
+        </div>
+        <div class="actions">
+          <button id="{{ prefix }}-copy" class="button ghost" type="button">复制内容</button>
+          <button id="{{ prefix }}-download" class="button" type="button">下载 .md</button>
+          <button id="{{ prefix }}-send-to-anki" class="button primary" type="button" data-anki-feedback="{{ prefix }}-anki-feedback">加入待制卡</button>
+        </div>
+      </div>
+      <div id="{{ prefix }}-anki-feedback" class="anki-feedback" hidden><span role="status"></span><a href="{{ anki_url }}#candidate-title">查看清单 →</a></div>
+      <div id="{{ prefix }}-saved" class="anki-feedback" hidden>
+        <span role="status"></span><a href="{{ url_for('video_page') }}">查看文档 →</a>
+      </div>
+    {% else %}
+      <h2 class="sr-only" id="{{ prefix }}-result-title">{{ heading }}</h2>
+    {% endif %}
+    {{ reading_editor(prefix, language) }}
+  </section>
+{% endmacro %}
+
+{% macro reading_editor(prefix, language) %}
+    <div class="result-toolbar">
+      <div class="toolbar-inline">
+        {% if prefix == "video" %}
+          <div id="video-versions" class="segmented" role="group" aria-label="文档版本">
+            <button id="video-reading" class="seg-btn" type="button" aria-pressed="true">阅读版</button>
+            <button id="video-subtitles" class="seg-btn" type="button" aria-pressed="false">字幕版</button>
+          </div>
+        {% endif %}
+        <div id="{{ prefix }}-view-toggle" class="segmented" role="group" aria-label="视图切换">
+          <button id="{{ prefix }}-mode-rich" class="seg-btn" type="button" aria-pressed="true">阅读标词</button>
+          <button id="{{ prefix }}-mode-source" class="seg-btn" type="button" aria-pressed="false">{{ '材料源码' if prefix == 'import' else 'Markdown 源码' }}</button>
+        </div>
+      </div>
+      {% if language == 'ja' %}
+        <div class="tap-mark-controls" hidden><p class="tap-mark-instructions" role="status"></p></div>
+      {% endif %}
+      <div id="{{ prefix }}-reading-tools" class="toolbar-inline reading-tools">
+        {% if language == 'ja' %}
+          <button id="{{ 'furigana-toggle-btn' if prefix == 'video' else prefix ~ '-furigana-btn' }}" class="button small furigana-toggle" type="button" aria-pressed="true" title="显示或隐藏汉字上方的假名注音">假名<span>注音</span></button>
+        {% endif %}
+        <button id="{{ prefix }}-mark-bold-btn" class="button small mark-button" type="button" title="选中词组后点击或按 Ctrl+B 加粗标词"><strong>B</strong> 标记生词</button>
+        {% if prefix in ("image", "translate") %}
+          <button id="{{ prefix }}-library" class="button small library-button" type="button" aria-haspopup="dialog">加入语料库</button>
+        {% endif %}
+        {% if language == 'ja' %}
+          <button class="button small tap-mark-retry" type="button" hidden>重选</button>
+          <button class="button small tap-mark-cancel" type="button" hidden>取消</button>
+        {% endif %}
+        {% if prefix == "video" %}
+          <button id="video-reading-save" class="button small reading-save" type="button">保存</button>
+        {% endif %}
+        <button class="button small subtle-accent fullscreen-toggle" type="button" aria-pressed="false">全屏阅读</button>
+        <button id="{{ prefix }}-reset-btn" class="button ghost small" type="button" hidden>恢复原稿</button>
+        <span id="{{ prefix }}-doc-stats" class="count-tag"></span>
+      </div>
+    </div>
+
+    <div id="{{ prefix }}-reading-stage" class="reading-stage">
+      <article id="{{ prefix }}-reading-canvas" class="reading-canvas markdown-reading" lang="{{ language }}" aria-label="阅读标词视图"></article>
+      <div id="{{ prefix }}-selection-popover" class="selection-popover" hidden>
+        <button id="{{ prefix }}-popover-mark-btn" class="popover-btn" type="button"><strong>B</strong> 标为生词</button>
+      </div>
+    </div>
+
+    <textarea id="{{ prefix }}-editor" class="video-editor" rows="16" lang="{{ language }}" aria-label="{{ '材料源码' if prefix == 'import' else 'Markdown 源码' }}编辑器" spellcheck="false" hidden></textarea>
+{% endmacro %}

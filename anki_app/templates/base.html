@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{{ app_name }}{% endblock %}</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23ac4522'/%3E%3Crect x='7' y='9' width='14' height='10' rx='2' fill='none' stroke='%23fff' stroke-width='1.8' opacity='.55'/%3E%3Crect x='11' y='13' width='14' height='10' rx='2' fill='%23ac4522' stroke='%23fff' stroke-width='1.8'/%3E%3C/svg%3E">
+  <script>
+    (function () {
+      try {
+        const saved = localStorage.getItem("anki-theme");
+        if (saved === "dark" || saved === "light") {
+          document.documentElement.dataset.theme = saved;
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="{{ static_url('app.css') }}">
+  <script src="{{ static_url('common.js') }}" defer></script>
+  {% block reader_scripts %}
+    <script src="{{ static_url('reading_interactions.js') }}" defer></script>
+    <script src="{{ static_url('reading_editor.js') }}" defer></script>
+  {% endblock %}
+  {% block scripts %}{% endblock %}
+</head>
+<body data-learning-language="{{ learning_language }}" data-session-tracking="{{ '1' if session_tracking_enabled() else '0' }}" {% block body_attrs %}{% endblock %}>
+  {% include 'header.html' %}
+  <main class="shell">
+    {% block content %}{% endblock %}
+  </main>
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>

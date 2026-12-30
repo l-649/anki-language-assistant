@@ -1,0 +1,15 @@
+.venv/
+.tools/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.env
+.env.*
+!.env.example
+*cookies*.txt
+*.apkg
+!/examples/japanese-demo.apkg
+*.colpkg
+/data/
+/.codex-attachments/
+/英语材料/

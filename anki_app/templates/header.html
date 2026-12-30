@@ -1,0 +1,83 @@
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="{{ url_for('index') }}">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="4" y="5" width="12" height="9" rx="2" opacity="0.55"></rect>
+          <rect x="8" y="10" width="12" height="9" rx="2" fill="var(--accent)"></rect>
+        </svg>
+      </span>
+      <span class="brand-name">{{ app_name }}</span>
+    </a>
+
+    <nav class="app-nav" aria-label="功能导航">
+      <a href="{{ url_for('index') }}" {% if current_page == 'video' %}aria-current="page"{% endif %}>
+        <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+          <rect x="2.5" y="4.5" width="15" height="11" rx="2.5"></rect>
+          <path d="M8.5 7.75 12.75 10l-4.25 2.25V7.75Z" fill="currentColor" stroke="none"></path>
+        </svg>
+        <span>视频字幕</span>
+      </a>
+      <a href="{{ url_for('image_page') }}" {% if current_page == 'image' %}aria-current="page"{% endif %}>
+        <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="4" width="15" height="12" rx="2.5"></rect>
+          <circle cx="7" cy="8" r="1.2" fill="currentColor" stroke="none"></circle>
+          <path d="m4.5 14 3.8-3.8a1 1 0 0 1 1.4 0L12 12.5l1.6-1.6a1 1 0 0 1 1.4 0L16.5 12.5"></path>
+        </svg>
+        <span>图片识别</span>
+      </a>
+      <a href="{{ url_for('translation_page') }}" {% if current_page == 'translate' %}aria-current="page"{% endif %}>
+        <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2 4h9M6.5 2v2M4 6c1 3.5 3 5.5 6 7M9.5 5c-.5 4-3 6.5-6.5 8M11 17l3.5-8 3.5 8M12.4 14h4.2"></path>
+        </svg>
+        <span>翻译与整理</span>
+      </a>
+      <a href="{{ url_for('anki_page') }}" {% if current_page == 'anki' %}aria-current="page"{% endif %}>
+        <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+          <rect x="3" y="4" width="14" height="12" rx="2.5"></rect>
+          <path d="M6.5 8h7M6.5 11.5h4.5"></path>
+        </svg>
+        <span>Anki 制卡</span>
+        {% set current_anki_count = anki_counts.get(learning_language, 0) if anki_counts is defined else 0 %}
+        <span id="nav-anki-count" class="nav-count" {% if not current_anki_count %}hidden{% else %}aria-label="{{ current_anki_count }} 项待制卡内容"{% endif %}>{{ '999+' if current_anki_count > 999 else (current_anki_count if current_anki_count else '') }}</span>
+      </a>
+      <a href="{{ url_for('video_library_page') }}" {% if current_page == 'library' %}aria-current="page"{% endif %}>
+        <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+          <path d="M5 3.5h10a1 1 0 0 1 1 1v12l-6-3.5-6 3.5v-12a1 1 0 0 1 1-1Z"></path>
+        </svg>
+        <span>语料库</span>
+      </a>
+    </nav>
+
+    <div class="topbar-meta">
+      <label class="language-switch">
+        <span class="sr-only">学习语言</span>
+        <select id="learning-language" aria-label="学习语言" data-library-url="{{ url_for('video_library_page') }}">
+          {% set en_count = anki_counts.get('en', 0) if anki_counts is defined else 0 %}
+          {% set ja_count = anki_counts.get('ja', 0) if anki_counts is defined else 0 %}
+          <option value="en" {% if learning_language == 'en' %}selected{% endif %}>英语{% if learning_language != 'en' and en_count %} ({{ en_count }}){% endif %}</option>
+          <option value="ja" {% if learning_language == 'ja' %}selected{% endif %}>日语{% if learning_language != 'ja' and ja_count %} ({{ ja_count }}){% endif %}</option>
+        </select>
+      </label>
+      <span class="env-pill {{ 'ok' if deepseek_ready else 'warn' }}" title="{% if deepseek_ready %}DeepSeek API 已配置{% else %}在 .env 中配置 DEEPSEEK_API_KEY 后可启用 AI 功能{% endif %}">
+        <span class="dot" aria-hidden="true"></span>
+        <span>DeepSeek{% if not deepseek_ready %} 未配置{% endif %}</span>
+      </span>
+      {% if current_page == 'video' %}
+      <span class="env-pill {{ 'ok' if tools_ready else 'danger' }}" title="{% if tools_ready %}FFmpeg 工具已就绪{% else %}需要安装 ffmpeg 与 ffprobe{% endif %}">
+        <span class="dot" aria-hidden="true"></span>
+        <span>FFmpeg{% if not tools_ready %} 缺失{% endif %}</span>
+      </span>
+      {% endif %}
+      <button id="theme-toggle" class="icon-button" type="button" aria-label="切换深色模式" title="切换浅色 / 深色主题">
+        <svg class="icon-sun" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+          <circle cx="10" cy="10" r="3.5"></circle>
+          <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4"></path>
+        </svg>
+        <svg class="icon-moon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+          <path d="M15.8 11.7A6.5 6.5 0 0 1 8.3 4.2a6.5 6.5 0 1 0 7.5 7.5Z"></path>
+        </svg>
+      </button>
+    </div>
+  </div>
+</header>

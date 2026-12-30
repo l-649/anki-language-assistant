@@ -1,0 +1,25 @@
+{% macro file_card(replace_label, readable=false, compact=false) %}
+<div class="file-card{% if compact %} compact{% endif %}" data-file-card hidden>
+  <div class="file-card-top">
+    <span class="file-card-icon" aria-hidden="true">
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="m4.5 10.5 3.5 3.5 7.5-8"></path>
+      </svg>
+    </span>
+    <div class="file-card-info">
+      <div class="file-card-head">
+        {% if not compact %}<span class="file-card-badge">已选择</span>{% endif %}
+        <span class="file-card-name" data-file-name></span>
+      </div>
+      <span class="file-card-meta" data-file-meta></span>
+    </div>
+  </div>
+  <div class="file-card-actions">
+    {% if readable %}
+      <button id="file-read" class="button small subtle-accent" type="button">全屏阅读</button>
+    {% endif %}
+    <button class="button ghost small" type="button" data-file-replace>{{ replace_label }}</button>
+    <button class="button subtle small" type="button" data-file-clear>取消</button>
+  </div>
+</div>
+{% endmacro %}

@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% from "reading_result.html" import reading_result with context %}
+
+{% set result_label = material_label ~ ('阅读文档' if organize else '译文') %}
+{% block title %}翻译与整理 · {{ app_name }}{% endblock %}
+
+{% block scripts %}
+  <script src="{{ static_url('library_dialog.js') }}" defer></script>
+  <script src="{{ static_url('translation.js') }}" defer></script>
+{% endblock %}
+
+{% block body_attrs %}data-mode="{{ 'organize' if organize else 'translate' }}" data-deepseek-ready="{{ 'true' if deepseek_ready else 'false' }}"{% endblock %}
+
+{% block content %}
+  <div class="page-head">
+    <div class="page-title">
+      <h1>翻译与整理</h1>
+    </div>
+  </div>
+
+  <div class="workbench">
+    <aside class="sidebar" aria-labelledby="translate-source-title">
+      <section class="panel source-panel">
+        <div class="panel-head-inline">
+          <nav id="translate-source-title" class="segmented" aria-label="文本处理方式">
+            <a class="seg-btn" href="{{ url_for('translation_page') }}" {% if not organize %}aria-current="page"{% endif %}>中文翻译</a>
+            <a class="seg-btn" href="{{ url_for('translation_page').include_query_params(mode='organize') }}" {% if organize %}aria-current="page"{% endif %}>直接粘贴</a>
+          </nav>
+        </div>
+        <form id="translate-form" class="source-form" data-timeouts='{{ text_timeouts | tojson }}'>
+          <div class="field-block">
+            <label for="translate-doc-title">文档名称 <span class="optional">可选</span></label>
+            <input id="translate-doc-title" type="text" maxlength="100">
+          </div>
+          <div class="field-block">
+            <div class="label-row">
+              <label for="translate-text">{{ material_label ~ '原文' if organize else '待翻译内容' }}</label>
+              <span id="translate-count" class="count-tag">0 / {{ text_limit }}</span>
+            </div>
+            <textarea id="translate-text" lang="{{ learning_language if organize else 'zh-CN' }}" rows="12" maxlength="{{ text_limit }}" required></textarea>
+          </div>
+          <div class="submit-row">
+            <button id="translate-start" class="button primary wide" type="submit" disabled>{{ '整理为阅读文档' if organize else '翻译为' ~ material_label }}</button>
+            <button id="translate-cancel" class="button subtle" type="button" hidden>取消</button>
+          </div>
+          {% if not deepseek_ready %}
+            <p class="status error">处理文本需要配置 <code>DEEPSEEK_API_KEY</code>，请在根目录 <code>.env</code> 中配置后重启应用。</p>
+          {% endif %}
+        </form>
+        <p id="translate-status" class="status" role="status" hidden></p>
+        <p id="translate-storage-status" class="status" role="status" hidden></p>
+      </section>
+    </aside>
+
+    <div class="workspace">
+      <section id="translate-empty" class="panel" aria-labelledby="translate-empty-title">
+        <div class="empty">
+          <div class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+              <path d="M5 5h10M10 3v2M7 7c1 4 3 6 7 8M13 6c0 4-3 7-7 9M14 20l4-9 4 9M15.5 17h5"></path>
+            </svg>
+          </div>
+          <h2 id="translate-empty-title" class="empty-title">{{ result_label }}</h2>
+        </div>
+      </section>
+      {{ reading_result("translate", url_for("anki_page"), result_label, learning_language) }}
+    </div>
+  </div>
+
+  {% include 'library_dialog.html' %}
+{% endblock %}

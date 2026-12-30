@@ -1,0 +1,20 @@
+  <dialog id="library-dialog" class="panel library-dialog" aria-labelledby="library-dialog-title">
+    <form id="library-form" class="source-form">
+      <h2 id="library-dialog-title">加入{{ language_label }}语料库</h2>
+      <label class="field-block">目标文档
+        <select id="library-target" required autofocus></select>
+      </label>
+      <label id="library-new" class="field-block" hidden>新文档名称
+        <input id="library-title" type="text" maxlength="100">
+      </label>
+      <label class="field-block">
+        <span id="library-scope">文档内容</span>
+        <textarea id="library-markdown" rows="6" required lang="{{ learning_language }}" spellcheck="false"></textarea>
+      </label>
+      <p id="library-status" class="status" role="status" hidden></p>
+      <div class="actions">
+        <button id="library-cancel" class="button ghost" type="button">取消</button>
+        <button id="library-confirm" class="button primary" type="submit">追加到文末</button>
+      </div>
+    </form>
+  </dialog>

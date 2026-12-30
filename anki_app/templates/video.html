@@ -1,0 +1,193 @@
+{% extends "base.html" %}
+{% from "file_card.html" import file_card %}
+{% from "reading_result.html" import reading_editor %}
+
+{% block title %}{% if saved_id is not none %}语料文档{% else %}视频字幕{% endif %} · {{ app_name }}{% endblock %}
+
+{% block scripts %}
+  <script src="{{ static_url('video.js') }}" defer></script>
+{% endblock %}
+
+{% block content %}
+  <div class="page-head">
+    <div class="page-title">
+      {% if saved_id is not none %}
+        <h1>语料文档</h1>
+      {% else %}
+        <h1>视频字幕</h1>
+        <p>提取{{ material_label }}字幕或转写语音，整理为可标词的学习材料。</p>
+      {% endif %}
+    </div>
+    {% if saved_id is not none %}
+      <a class="button" href="{{ url_for('video_library_page') }}">返回语料库</a>
+    {% endif %}
+  </div>
+
+  <div{% if saved_id is none %} class="workbench"{% endif %}>
+    {% if saved_id is none %}
+    <aside class="sidebar" aria-label="视频来源">
+      <section class="panel source-panel">
+        <div class="panel-head-inline">
+          <h2>视频来源</h2>
+          <div class="segmented" role="tablist" aria-label="视频输入方式">
+            <button id="source-tab-bilibili" class="seg-btn" type="button" role="tab" aria-selected="true" aria-controls="bilibili-form">Bilibili</button>
+            <button id="source-tab-local" class="seg-btn" type="button" role="tab" aria-selected="false" aria-controls="video-upload">本地视频</button>
+          </div>
+        </div>
+
+        <form id="bilibili-form" class="source-form">
+          <div class="field-block">
+            <label for="bilibili-url">公开视频链接</label>
+            <input id="bilibili-url" name="url" type="url" maxlength="2048" required>
+            {% if not bilibili_auth_ready %}
+              <p class="field-help">读取需要登录的字幕时，请在 <code>.env</code> 中配置 <code>BILIBILI_COOKIES_FILE</code> 或 <code>BILIBILI_SESSDATA</code>。</p>
+            {% endif %}
+            {% if bilibili_auth_ready %}
+            <div id="bilibili-auth-status" class="auth-status checking" role="status" aria-live="polite">
+              <span class="auth-status-dot" aria-hidden="true"></span>
+              <span id="bilibili-auth-status-text" class="auth-status-text">正在检测 Bilibili Cookie 状态…</span>
+              <button id="bilibili-auth-refresh" class="auth-status-refresh" type="button">重新检测</button>
+            </div>
+            {% endif %}
+          </div>
+        </form>
+
+        <form id="video-upload" class="source-form" data-tools-ready="{{ 'true' if tools_ready else 'false' }}" hidden>
+          <div class="field-block">
+            <label for="video-file">本地视频文件</label>
+            <div class="file-picker-wrap" data-dropzone="video-file">
+              <input id="video-file" class="file-input-hidden" name="video" type="file" accept="video/*,.mkv,.avi,.mov,.webm,.wmv,.flv,.ts,.mpeg,.mpg" required>
+              <label class="dropzone" for="video-file" data-dropzone-empty>
+                <div class="dropzone-content">
+                  <svg class="dropzone-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                    <rect x="3" y="5" width="18" height="14" rx="2.5"></rect>
+                    <path d="M10 9.5 14.5 12 10 14.5v-5Z" fill="currentColor" stroke="none"></path>
+                  </svg>
+                  <span class="dropzone-title">点击或拖拽视频文件到此处</span>
+                  <span class="dropzone-meta">支持 MP4、MKV、MOV、WebM、AVI 等常见格式</span>
+                </div>
+              </label>
+              {{ file_card("更换视频") }}
+            </div>
+            {% if not deepseek_ready %}
+              <p class="field-help">语音转写需要配置 <code>DEEPSEEK_API_KEY</code>。</p>
+            {% endif %}
+          </div>
+        </form>
+
+        <div class="field-block time-range-block">
+          <div class="label-row">
+            <label for="video-start-time">字幕时间段<span class="optional">可选</span></label>
+            <button id="time-range-clear" class="button ghost small" type="button" hidden>清空</button>
+          </div>
+          <div class="time-range-inputs">
+            <input id="video-start-time" name="start_seconds" type="text" inputmode="decimal" autocomplete="off" placeholder="开始" aria-label="开始时间">
+            <span class="time-range-sep" aria-hidden="true">至</span>
+            <input id="video-end-time" name="end_seconds" type="text" inputmode="decimal" autocomplete="off" placeholder="结束" aria-label="结束时间">
+          </div>
+          <p class="field-help">可填秒数、分:秒或时:分:秒，留空不限。</p>
+        </div>
+
+        <button id="bilibili-start" class="button primary wide source-submit" type="submit" form="bilibili-form" {% if not tools_ready %}disabled{% endif %}>处理 Bilibili 视频</button>
+        <button id="video-start" class="button primary wide source-submit" type="submit" form="video-upload" {% if not tools_ready %}disabled{% endif %} hidden>开始处理</button>
+
+        {% if not tools_ready %}
+          <p class="status error">找不到 <code>ffmpeg</code> 或 <code>ffprobe</code>。请将可执行文件放入 <code>.tools/ffmpeg/bin</code> 或加入系统 PATH 后刷新页面。</p>
+        {% endif %}
+      </section>
+    </aside>
+    {% endif %}
+
+    <div class="workspace">
+      {% if saved_id is none %}
+      <section class="panel" aria-labelledby="video-status-title">
+        <div class="section-head">
+          <div>
+            <h2 id="video-status-title">处理进度</h2>
+            <p id="video-job-title" class="section-meta" hidden></p>
+          </div>
+          <span id="video-elapsed" class="count-tag" hidden>00:00</span>
+        </div>
+
+        <ol id="video-pipeline" class="pipeline" aria-label="处理阶段">
+          <li data-stage="prepare"><span class="pipe-dot"></span><span>读取信息</span></li>
+          <li data-stage="extract"><span class="pipe-dot"></span><span>提取字幕／音频</span></li>
+          <li data-stage="transcribe"><span class="pipe-dot"></span><span>字幕识别</span></li>
+          <li data-stage="done"><span class="pipe-dot"></span><span>生成文档</span></li>
+        </ol>
+
+        <p id="video-status" class="status" role="status">等待提交视频。</p>
+        <p id="video-notice" class="notice-box" hidden></p>
+
+        <div id="video-progress-wrap" class="progress-wrap" hidden>
+          <div class="progress-head">
+            <span id="video-progress-label" class="field-help">处理中…</span>
+            <span id="video-progress-pct" class="count-tag"></span>
+          </div>
+          <progress id="video-progress" class="video-progress" aria-label="处理进度"></progress>
+        </div>
+
+        <form id="track-form" class="track-form" hidden>
+          <label for="video-track">选择字幕轨
+            <select id="video-track" required></select>
+          </label>
+          <button class="button primary" type="submit">继续处理</button>
+        </form>
+        <p id="track-sample" class="sample-box" hidden></p>
+
+        <div class="actions status-actions">
+          <button id="video-pause" class="button" type="button" hidden>暂停提取</button>
+          <button id="video-retry" class="button" type="button" hidden>重试</button>
+          <button id="use-local-video" class="button ghost" type="button" hidden>改用本地视频上传</button>
+        </div>
+      </section>
+      {% else %}
+        <p id="saved-video-status" class="status" role="status">正在打开语料文档…</p>
+      {% endif %}
+
+      <section id="video-result" class="panel" aria-labelledby="video-result-title"
+        data-source-labels='{{ source_labels | tojson }}'{% if saved_id is not none %} data-saved-id="{{ saved_id }}"{% endif %} hidden>
+        <div class="section-head">
+          <div>
+            <h2 id="video-result-title">学习材料</h2>
+            <p id="video-result-meta" class="section-meta"></p>
+          </div>
+          <div class="actions">
+            <button id="video-save" class="button subtle-accent" type="button">保存到语料库</button>
+            <button id="video-copy" class="button ghost" type="button">复制内容</button>
+            <button id="video-download" class="button" type="button">下载阅读版</button>
+            <button id="send-to-anki" class="button primary" type="button" data-anki-feedback="video-anki-feedback">加入待制卡</button>
+          </div>
+        </div>
+        <p id="video-save-status" class="status" role="status" hidden></p>
+        <div id="video-anki-feedback" class="anki-feedback" hidden><span role="status"></span><a href="{{ url_for('anki_page') }}#candidate-title">查看清单 →</a></div>
+
+        {{ reading_editor("video", learning_language) }}
+        <pre id="video-preview" class="video-preview" tabindex="0" aria-label="字幕版文档内容" hidden></pre>
+      </section>
+    </div>
+  </div>
+  <dialog id="video-anki-picker" class="panel library-dialog" aria-labelledby="video-anki-picker-title">
+    <form class="source-form" method="dialog">
+      <div class="panel-head-inline">
+        <h2 id="video-anki-picker-title">选择要加入待制卡的标词</h2>
+        <button id="video-anki-clear" class="link-button" type="button">清空选择</button>
+      </div>
+      <input id="video-anki-filter" type="search" maxlength="240" placeholder="筛选词条或例句…" aria-label="筛选标词">
+      <ul id="video-anki-candidates" class="candidate-list" aria-label="文档中的标词"></ul>
+      <div id="video-anki-pagination" class="actions" hidden>
+        <button id="video-anki-prev" class="button small" type="button">上一页</button>
+        <span id="video-anki-page" class="field-help"></span>
+        <button id="video-anki-next" class="button small" type="button">下一页</button>
+      </div>
+      <p id="video-anki-picker-status" class="status" role="status" hidden></p>
+      <div class="actions picker-footer">
+        <p id="video-anki-selection" class="field-help" role="status"></p>
+        <div class="actions">
+          <button id="video-anki-cancel" class="button ghost" type="button" autofocus>取消</button>
+          <button id="video-anki-confirm" class="button primary" type="submit" value="add" disabled>加入所选词条</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+{% endblock %}
