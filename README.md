@@ -63,7 +63,7 @@
 
 支持 Bilibili 链接与本地视频切换、自定义起止时间段，以及四阶段实时处理进度追踪。
 
-![视频字幕提取界面，支持 Bilibili 链接与本地视频、时间段截取和处理进度展示](docs/screenshots/video-workspace.png)
+![视频字幕提取界面，支持 Bilibili 链接与本地视频、时间段截取和处理进度展示](docs/screenshots/video-workspace.jpg)
 
 </details>
 
