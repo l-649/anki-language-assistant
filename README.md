@@ -24,13 +24,13 @@
 
 </details>
 
-日语卡片正面显示词条和原句。「勉強する」这类由名词和「する」构成的词条，正面提示「勉強」，背面保留完整词形。答案可显示假名、东京式音调、词性、中文释义、变形说明与例句译文。
+成品卡片取自上图标出的「リラックスして」。正面显示「リラックス」和播客原句，背面显示完整词形「リラックスする」、サ变动词的分类、词源、变形说明和例句译文。
 
 | Anki 卡片正面 | Anki 卡片背面 |
 | --- | --- |
-| ![Anki 卡片正面，词条与原句](docs/screenshots/anki-front.png) | ![Anki 卡片背面，假名和中文释义](docs/screenshots/anki-back.png) |
+| ![Anki 卡片正面，リラックス和播客原句](docs/screenshots/anki-front.png) | ![Anki 卡片背面，完整词形、词性、释义和发音按钮](docs/screenshots/anki-back.png) |
 
-成品卡片使用原创短文《雨上がりの散歩》。下载 [日语示例牌组](examples/japanese-demo.apkg?raw=true) 后，可在 Anki 中直接导入体验。牌组含一张「遠回り」卡片，背面可播放词条和例句两段发音。
+可将 [日语示例牌组](examples/japanese-demo.apkg?raw=true) 直接导入 Anki。背面两个播放按钮对应合成的词条发音和例句朗读。语料节选来自 [《田中ラジオ》第 1 集](https://www.bilibili.com/video/BV1xggEeLEyV/?p=1)。
 
 ## 快速开始
 
@@ -46,7 +46,7 @@ python -m venv .venv
 
 启动器会自动打开浏览器。完成安装后，也可双击 `启动语言学习助手.vbs`。首次使用时，在页面顶部将「学习语言」切换为「日语」。
 
-1. 打开「Anki 制卡」，在「导入材料」上传 [日语示例 Markdown](examples/japanese.md)，点击「提取生词」。也可以上传自己的 `.md` 文件，用 `**生词**` 预先标记。
+1. 打开「Anki 制卡」，在「导入材料」上传 [播客例句 Markdown](examples/japanese.md)，点击「提取生词」。也可以上传自己的 `.md` 文件，用 `**生词**` 预先标记。
 2. 在待制卡清单选择词条，点击「创建草稿」并填写卡片，或配置 DeepSeek 后点击「AI 生成卡片」。如从语料库开始，先在阅读页面点击「制卡」并选择要加入待制卡清单的词条。
 3. 查看正反面预览，导出 `.apkg`，在 Anki 中通过「文件 → 导入」打开。也可以导出两字段 CSV。导入 CSV 时将两列映射到正面和背面，并启用 HTML。
 
@@ -64,4 +64,4 @@ python -m venv .venv
 
 语料库、制卡草稿和发音缓存保存在项目下的 `data/`。运行测试请使用 `.\.venv\Scripts\python.exe -m unittest discover -s tests`。FFmpeg 集成测试在系统检测到 FFmpeg 和 ffprobe 时运行。
 
-本项目采用 [MIT 许可证](LICENSE)。
+项目代码采用 [MIT 许可证](LICENSE)。

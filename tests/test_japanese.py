@@ -183,20 +183,25 @@ class JapaneseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(translated.json()["markdown"], "誰もが気付かぬうちに\n")
         self.assertIn("日文 Markdown", translate.call_args.kwargs["json"]["messages"][0]["content"])
 
-        candidate = extract_candidates("駅へ向かう途中、細い道に入り、いつもより少し**遠回り**をした。", "ja")[0]
+        example = (PROJECT_DIR / "examples" / "japanese.md").read_text(encoding="utf-8")
+        candidate = extract_candidates(example, "ja")[0]
         fields = {
             "id": 1,
-            "entry": "遠回り",
-            "pitch": "③（中高型）",
-            "entry_reading": "遠[とお]回[まわ]り",
-            "part_of_speech": "名词；动词形式属サ变（第三类动词）",
-            "meaning": "绕远路；绕道。",
-            "example_reading": "駅[えき]へ向[む]かう途中[とちゅう]、細[ほそ]い道[みち]に入[はい]り、いつもより少[すこ]し遠[とお]回[まわ]りをした。",
-            "inflection": "例句用「遠回[とおまわ]りをした」。「した」为过去式。",
-            "translation": "去车站的路上，我拐进一条小路，比平时稍微绕了点路。",
+            "entry": "リラックスする",
+            "pitch": "②（中高型）",
+            "entry_reading": "リラックスする",
+            "part_of_speech": "サ变动词（第三类动词）；自动词",
+            "meaning": "放松；放松身心。",
+            "example_reading": "字幕[じまく]を見[み]ながらでも大丈夫[だいじょうぶ]なのでラジオのように楽[らく]な気[き]持[も]ちでコーヒー片手[かたて]にリラックスして聞[き]いていただけると嬉[うれ]しいです。",
+            "focus": "リラックスして",
+            "inflection": "「リラックスして」是て形，修饰「聞く」，表示放松地听。",
+            "loanword_origin": "relax",
+            "translation": "边看字幕也没关系。如果你能像听广播一样，一边喝咖啡一边放松地听，我会很高兴。",
         }
         post.return_value = completion(json.dumps({"cards": [fields]}, ensure_ascii=False))
-        generated = await self.client.post("/api/generate", json={"candidates": [candidate.model_dump()]})
+        generated = await self.client.post("/api/generate", json={
+            "candidates": [{**candidate.model_dump(), "preserve_example": True}],
+        })
         self.assertEqual(generated.status_code, 200)
         card = generated.json()[0]
         self.assertEqual(card["language"], "ja")
@@ -214,13 +219,14 @@ class JapaneseTests(unittest.IsolatedAsyncioTestCase):
         for side in rows[0]:
             self.assertIn("background-color:var(--ja-paper,#fbfbf7)", side)
             self.assertIn(".nightMode,.night_mode", side)
-        self.assertIn('<div style="font-size:26px; font-weight:700;">遠回り</div>', preview["front"])
-        self.assertIn(f'[例] {candidate.example.replace("遠回り", "<b>遠回り</b>")}', preview["front"])
-        self.assertIn("<ruby>遠回<rt>とおまわ</rt></ruby>り<span", preview["back"])
-        self.assertIn(">③</span>", preview["back"])
+        self.assertIn('<div style="font-size:26px; font-weight:700;">リラックス</div>', preview["front"])
+        self.assertIn(f'[例] {candidate.example.replace("リラックスして", "<b>リラックスして</b>")}', preview["front"])
+        self.assertIn("リラックスする</div>", preview["back"])
+        self.assertIn("<ruby>字<rt>じ</rt></ruby><ruby>幕<rt>まく</rt></ruby>", preview["back"])
+        self.assertIn(">②</span>", preview["back"])
         self.assertIn("<b>例句：</b>", preview["back"])
         self.assertNotIn("<b>例句</b>", preview["back"])
-        self.assertNotIn("③", preview["front"])
+        self.assertNotIn("②", preview["front"])
         for text in ("读音", "原文例句", "东京式音调", "中高型"):
             self.assertNotIn(text, preview["back"])
         self.assertIn("anki-ja.csv", exported.headers["content-disposition"])
