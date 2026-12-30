@@ -104,7 +104,7 @@ class JapaneseTests(unittest.IsolatedAsyncioTestCase):
         card = response.json()[0]
         self.assertEqual(card["loanword_origin"], "relax")
         preview = (await self.client.post("/api/preview", json=card)).json()
-        self.assertIn('<div style="font-size:26px; font-weight:700;">リラックスする</div>', preview["front"])
+        self.assertIn('<div style="font-size:26px; font-weight:700;">リラックス</div>', preview["front"])
         self.assertIn('<div style="text-align:left; font-size:15px; line-height:1.6; color:#555;">[例] 家で<b>リラックスした</b>。</div>', preview["front"])
         self.assertNotIn("<rt>", preview["front"])
         self.assertNotIn("放松", preview["front"])
@@ -189,10 +189,10 @@ class JapaneseTests(unittest.IsolatedAsyncioTestCase):
             "entry": "遠回り",
             "pitch": "③（中高型）",
             "entry_reading": "遠[とお]回[まわ]り",
-            "part_of_speech": "名词；「遠回りする」为サ变动词（第三类动词）",
+            "part_of_speech": "名词；动词形式属サ变（第三类动词）",
             "meaning": "绕远路；绕道。",
             "example_reading": "駅[えき]へ向[む]かう途中[とちゅう]、細[ほそ]い道[みち]に入[はい]り、いつもより少[すこ]し遠[とお]回[まわ]りをした。",
-            "inflection": "例句用「遠回[とおまわ]りをした」。「した」是「する」的过去式。",
+            "inflection": "例句用「遠回[とおまわ]りをした」。「した」为过去式。",
             "translation": "去车站的路上，我拐进一条小路，比平时稍微绕了点路。",
         }
         post.return_value = completion(json.dumps({"cards": [fields]}, ensure_ascii=False))
@@ -224,6 +224,16 @@ class JapaneseTests(unittest.IsolatedAsyncioTestCase):
         for text in ("读音", "原文例句", "东京式音调", "中高型"):
             self.assertNotIn(text, preview["back"])
         self.assertIn("anki-ja.csv", exported.headers["content-disposition"])
+
+    def test_japanese_question_only_shortens_noun_suru_compounds(self):
+        for entry, headword in (
+            ("勉強する", "勉強"), ("遠回りする", "遠回り"), ("する", "する"),
+            ("こする", "こする"), ("愛する", "愛する"), ("何とかする", "何とかする"),
+        ):
+            with self.subTest(entry=entry):
+                front, _ = render_card(Card(language="ja", entry=entry, example=entry + "。"))
+                self.assertIn(f'font-weight:700;">{headword}</div>', front)
+                self.assertIn("[例] " + entry + "。", front)
 
     @patch.dict(os.environ, {"DEEPSEEK_API_KEY": "mock-only"})
     @patch("anki_app.image_ocr.httpx.post")
