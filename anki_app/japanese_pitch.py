@@ -1,4 +1,4 @@
-"""Conservative Tokyo pitch-accent adjustments for isolated, short kana readings."""
+"""Tokyo accent labels and non-destructive checks for isolated readings."""
 
 import math
 import re
@@ -7,6 +7,7 @@ from operator import mul
 from statistics import median
 from typing import NamedTuple
 
+from .furigana import katakana_to_hiragana, ruby_parts, word_features
 from .speech_quality import UnusableClip
 
 
@@ -32,14 +33,50 @@ def display_accent(pitch: str) -> str:
     return chr(0x2460 + number - 1) if number <= 20 else str(number)
 
 
-def parse_accent(reading: str, pitch: str) -> Accent | None:
+def _mora_count(reading: str) -> int:
+    return len(re.sub("[ぁぃぅぇぉゃゅょゎァィゥェォャュョヮ]", "", reading))
+
+
+def headword_accent(entry: str, annotated: str, suggested: str) -> str:
+    """Resolve newly generated dictionary headwords, preserving contextual choices."""
+    parts = ruby_parts(annotated)
+    if "".join(base for base, _ in parts) != entry:
+        return suggested
+    kana = katakana_to_hiragana("".join(reading or base for base, reading in parts))
+    if not re.fullmatch(r"[ぁ-ゖー]+", kana):
+        return suggested
+    # Inflected forms can have a different accent even with the same spelling.
+    matches = [
+        feature for feature in word_features(entry)
+        if katakana_to_hiragana(feature.kana) == kana
+        and feature.cForm in {"*", "終止形-一般"}
+        and feature.pos1 not in {"記号", "補助記号", "接頭辞", "接尾辞"}
+        and feature.pos2 != "固有名詞"
+    ]
+    if len({feature.lemma for feature in matches}) != 1:
+        return suggested
+    labels = {feature.aType for feature in matches}
+    if len(labels) != 1:
+        return suggested
+    label = labels.pop()
+    if not label or not re.fullmatch(r"[0-9]+(?:,[0-9]+)*", label):
+        return suggested
+    moras = _mora_count(kana)
+    options = [display_accent(n) for n in label.split(",") if int(n) <= moras]
+    if not options:
+        return suggested
+    model_choice = display_accent(suggested)
+    return model_choice if model_choice in options else options[0]
+
+
+def parse_accent(reading: str, pitch: str, *, for_synthesis: bool = False) -> Accent | None:
     """Accept a single accent number and count contracted kana as one mora."""
     match = _accent_label(pitch)
     if not match or not re.fullmatch(r"[ぁ-ゖァ-ヶー]+", reading):
         return None
-    moras = len(re.sub("[ぁぃぅぇぉゃゅょゎァィゥェォャュョヮ]", "", reading))
+    moras = _mora_count(reading)
     drop = int(match[1])
-    if not 2 <= moras <= 8 or drop > moras:
+    if moras < 1 or drop > moras or (not for_synthesis and not 2 <= moras <= 8):
         return None
     kind = {0: "平板型", 1: "头高型", moras: "尾高型"}.get(drop, "中高型")
     if match[2] and match[2].replace("頭", "头") != kind:
@@ -78,54 +115,27 @@ def _pitch_track(samples: memoryview, rate: int) -> list[float | None]:
             for i in range(0, len(reduced) - width + 1, round(hz * .015))]
 
 
-def pitch_filter(samples: memoryview, rate: int, accent: Accent) -> str:
-    """Estimate the contrast between accent regions, leaving uncertain speech alone."""
+def check_pitch(samples: memoryview, rate: int, accent: Accent) -> None:
+    """Reject only clear reversals. Timing is estimated, never used to reshape audio."""
+    # Final drops need a following particle. Only test a two-mora rise or an internal drop.
+    rising = accent.drop in (0, accent.moras)
+    if rising and accent.moras != 2:
+        return
     track = _pitch_track(samples, rate)
     voiced = [i for i, hz in enumerate(track) if hz]
     if len(voiced) < 3 * accent.moras:
-        return ""
+        return
     start, end = voiced[0], voiced[-1] + 1
     span = (end - start) / accent.moras
     if not 4 <= span <= 18:
-        return ""
-
-    # A final drop is only audible with a following particle. Do not append one.
-    high_start = 0 if accent.drop == 1 else 1
-    high_end = accent.drop or accent.moras
-    edges = sorted({0, high_start, high_end, accent.moras})
-    regions = []
-    for left, right in zip(edges, edges[1:]):
-        lo = start + round(left * span)
-        hi = start + round(right * span)
-        values = [hz for hz in track[lo:hi] if hz]
-        if len(values) < max(3, (hi - lo) // 3):
-            return ""
-        regions.append((lo, left == high_start, median(values)))
-
-    high = next(hz for _, raised, hz in regions if raised)
-    low = max(hz for _, raised, hz in regions if not raised)
-    contrast = 12 * math.log2(high / low)
-    # Check the two adjacent moras at the expected drop. A later low ending
-    # can otherwise mask a rise at the very point where the voice should fall.
-    if 0 < accent.drop < accent.moras:
-        boundary = start + round(accent.drop * span)
-        before = [hz for hz in track[boundary - round(span):boundary] if hz]
-        after = [hz for hz in track[boundary:boundary + round(span)] if hz]
-        if min(len(before), len(after)) >= 4:
-            rise = 12 * math.log2(median(after) / median(before))
-            if 4 < rise < 9:
-                raise UnusableClip("词条音高走势与标注的下降位置明显不符")
-    if contrast >= 1.5 or contrast < -6:
-        return ""
-
-    # Keep small natural variations. Limit each region's shift to two semitones.
-    shift = min(2.0, (3 - contrast) / 2)
-    scales = []
-    for frame, raised, hz in regions:
-        change = shift if raised else min(0.0, 12 * math.log2(low / hz) - shift)
-        scales.append((frame, 2 ** (change / 12)))
-    # Windows are 45 ms wide with a 15 ms hop. Update at the centre of each window.
-    commands = ";".join(f"{frame * .015 + .0225:.4f} rubberband pitch {scale:.5f}"
-                        for frame, scale in scales[1:])
-    return (f"asetnsamples=n={round(rate * .01)},asendcmd=c='{commands}',"
-            f"rubberband=pitch={scales[0][1]:.5f}:window=short:formant=preserved:pitchq=consistency")
+        return
+    boundary = start + round((1 if rising else accent.drop) * span)
+    before = [hz for hz in track[boundary - round(span):boundary] if hz]
+    after = [hz for hz in track[boundary:boundary + round(span)] if hz]
+    if min(len(before), len(after)) < 4:
+        return
+    change = 12 * math.log2(median(after) / median(before))
+    # Larger jumps can be octave errors in the pitch estimator.
+    reversal = -change if rising else change
+    if 4 < reversal < 9:
+        raise UnusableClip("词条音高走势与标注明显不符")

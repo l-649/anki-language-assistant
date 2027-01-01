@@ -8,14 +8,12 @@
 {% endblock %}
 
 {% block content %}
-  <div class="page-head">
-    <div class="page-title"><h1>{{ language_label }}语料库</h1></div>
-    <div class="actions">
-      <a class="button" href="{{ url_for('translation_page').include_query_params(mode='organize') }}">粘贴原文</a>
-      <a class="button" href="{{ url_for('image_page') }}">图片识别</a>
-      <a class="button" href="{{ url_for('translation_page') }}">中文翻译</a>
-      <a id="new-video" class="button primary" href="{{ url_for('index') }}">处理视频</a>
-    </div>
+  <h1 class="sr-only">{{ language_label }}语料库</h1>
+  <div class="actions page-actions">
+    <a class="button" href="{{ url_for('translation_page').include_query_params(mode='organize') }}">粘贴原文</a>
+    <a class="button" href="{{ url_for('image_page') }}">图片识别</a>
+    <a class="button" href="{{ url_for('translation_page') }}">中文翻译</a>
+    <a id="new-video" class="button primary" href="{{ url_for('index') }}">处理视频</a>
   </div>
 
   {% if error_message %}

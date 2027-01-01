@@ -12,12 +12,7 @@
 {% block body_attrs %}data-mode="{{ 'organize' if organize else 'translate' }}" data-deepseek-ready="{{ 'true' if deepseek_ready else 'false' }}"{% endblock %}
 
 {% block content %}
-  <div class="page-head">
-    <div class="page-title">
-      <h1>翻译与整理</h1>
-    </div>
-  </div>
-
+  <h1 class="sr-only">翻译与整理</h1>
   <div class="workbench">
     <aside class="sidebar" aria-labelledby="translate-source-title">
       <section class="panel source-panel">

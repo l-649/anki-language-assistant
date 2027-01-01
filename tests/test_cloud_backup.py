@@ -3,9 +3,18 @@ import unittest
 from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
+from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from maintenance.cloud_backup import DATABASE_NAMES, prune_local_snapshots
+from maintenance.cloud_backup import (
+    DATABASE_NAMES,
+    database_hash,
+    download_snapshots,
+    has_verified_snapshot,
+    prune_local_snapshots,
+    snapshot_signature,
+)
 from maintenance.cloud_server_backup import prune_snapshots, run_backup
 
 
@@ -99,6 +108,45 @@ class LocalBackupRetentionTests(unittest.TestCase):
             self.assertEqual(len(removed), 4)
             remaining = [p for p in dest.iterdir() if p.is_dir()]
             self.assertEqual(len(remaining), 14)
+
+
+class LocalBackupRecoveryTests(unittest.TestCase):
+    def test_transient_failure_retries_with_a_fresh_archive(self):
+        def transfer(command, *, stdout, **options):
+            payload, code, error = next(attempts)
+            stdout.write(payload)
+            return CompletedProcess(command, code, stderr=error)
+
+        attempts = iter([
+            (b"partial transfer", 255, b"ssh: connect to host backup port 2222: Unknown error"),
+            (b"archive", 0, b""),
+        ])
+        with TemporaryDirectory() as tmp, patch("maintenance.cloud_backup.subprocess.run", side_effect=transfer):
+            archive = Path(tmp) / "snapshots.tar.gz"
+            with patch("maintenance.cloud_backup.time.sleep") as sleep, self.assertLogs(level="WARNING"):
+                download_snapshots(archive, Path("ssh-config"))
+            sleep.assert_called_once_with(15)
+            self.assertEqual(archive.read_bytes(), b"archive")
+
+    def test_authentication_failure_stops_without_retrying(self):
+        denied = CompletedProcess(["ssh"], 255, stderr=b"Permission denied (publickey).")
+        with TemporaryDirectory() as tmp, patch("maintenance.cloud_backup.subprocess.run", return_value=denied) as run:
+            with self.assertRaisesRegex(RuntimeError, "Permission denied"):
+                download_snapshots(Path(tmp) / "snapshots.tar.gz", Path("ssh-config"))
+            run.assert_called_once()
+
+    def test_skip_requires_a_matching_pair_of_databases(self):
+        today = date(2026, 12, 31)
+        with TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            folder = dest / "staging"
+            for name in DATABASE_NAMES:
+                _make_sqlite(folder / name)
+            signature = snapshot_signature([database_hash(folder / name) for name in DATABASE_NAMES])
+            snapshot = folder.rename(dest / f"{today.isoformat()}-{signature}")
+            self.assertTrue(has_verified_snapshot(dest, today))
+            _make_sqlite(snapshot / DATABASE_NAMES[0], "different")
+            self.assertFalse(has_verified_snapshot(dest, today))
 
 
 if __name__ == "__main__":

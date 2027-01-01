@@ -11,13 +11,7 @@
 {% block body_attrs %}data-deepseek-ready="{{ 'true' if deepseek_ready else 'false' }}" data-max-image-mb="{{ max_image_mb }}" data-max-images="{{ max_images }}"{% endblock %}
 
 {% block content %}
-  <div class="page-head">
-    <div class="page-title">
-      <h1>图片识别</h1>
-      <p>识别图片中的{{ material_label }}，整理为可标词的学习材料。</p>
-    </div>
-  </div>
-
+  <h1 class="sr-only">图片识别</h1>
   <div class="workbench">
     <aside class="sidebar" aria-label="图片来源">
       <section class="panel source-panel">

@@ -741,7 +741,7 @@ class VideoJobs:
         if index % ASR_RECHECK_INTERVAL == 0:
             return False
         # Workers can finish out of order. Use the latest completed pair on the timeline.
-        latest = max((i for i in job.segments if i < index), default=-1)
+        latest = next((i for i in range(index - 1, 0, -1) if i in job.segments), -1)
         if latest < 1 or latest - 1 not in job.segments:
             return False
         sample_indices = (latest - 1, latest)

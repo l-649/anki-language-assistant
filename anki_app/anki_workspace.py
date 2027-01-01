@@ -315,6 +315,100 @@ class AnkiWorkspaceStore:
             return {"updated_at": updated_at, "counts": counts}
         return {"workspace": normalized, "counts": counts}
 
+    def patch(
+        self,
+        language: Language,
+        changes: dict[str, Any],
+        *,
+        expected_updated_at: str | None = None,
+        compact: bool = False,
+    ) -> dict[str, Any]:
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            current = self._read_row(connection, language)
+            next_id = current.pop("_next_candidate_id")
+            if current["updated_at"] != expected_updated_at:
+                raise WorkspaceConflict(current)
+
+            delete_candidates = {
+                raw_id
+                for raw_id in (changes.get("delete_candidates") or [])
+                if isinstance(raw_id, int) and not isinstance(raw_id, bool)
+            }
+            candidates = [item for item in current["candidates"] if item["id"] not in delete_candidates]
+            candidate_index = {item["id"]: index for index, item in enumerate(candidates)}
+            for raw_item in changes.get("upsert_candidates") or []:
+                item = _normalize_candidate(raw_item, language)
+                if item is None:
+                    continue
+                if item["id"] in candidate_index:
+                    candidates[candidate_index[item["id"]]] = item
+                else:
+                    candidate_index[item["id"]] = len(candidates)
+                    candidates.append(item)
+
+            delete_cards = {
+                raw_id
+                for raw_id in (changes.get("delete_cards") or [])
+                if isinstance(raw_id, int) and not isinstance(raw_id, bool)
+            }
+            cards = [entry for entry in current["cards"] if entry[0] not in delete_cards]
+            card_index = {entry[0]: index for index, entry in enumerate(cards)}
+            for entry in changes.get("upsert_cards") or []:
+                if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                    continue
+                raw_id, raw_card = entry
+                if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id == 0:
+                    continue
+                normalized_card = _normalize_card(raw_card, language)
+                if raw_id in card_index:
+                    cards[card_index[raw_id]] = [raw_id, normalized_card]
+                else:
+                    card_index[raw_id] = len(cards)
+                    cards.append([raw_id, normalized_card])
+
+            remove_selected = {
+                raw_id
+                for raw_id in (changes.get("remove_selected") or [])
+                if isinstance(raw_id, int) and not isinstance(raw_id, bool)
+            }
+            selected = [raw_id for raw_id in current["selected"] if raw_id not in remove_selected]
+            seen_selected = set(selected)
+            for raw_id in changes.get("add_selected") or []:
+                if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id not in seen_selected:
+                    seen_selected.add(raw_id)
+                    selected.append(raw_id)
+
+            remove_generated = {
+                raw_id
+                for raw_id in (changes.get("remove_generated") or [])
+                if isinstance(raw_id, int) and not isinstance(raw_id, bool)
+            }
+            generated = [raw_id for raw_id in current["generated"] if raw_id not in remove_generated]
+            seen_generated = set(generated)
+            for raw_id in changes.get("add_generated") or []:
+                if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id not in seen_generated:
+                    seen_generated.add(raw_id)
+                    generated.append(raw_id)
+
+            merged = {
+                "candidates": candidates,
+                "selected": selected,
+                "cards": cards,
+                "generated": generated,
+                "activeId": changes["activeId"] if "activeId" in changes else current["activeId"],
+                "voiceId": changes["voiceId"] if "voiceId" in changes else current["voiceId"],
+            }
+            normalized = normalize_workspace(language, merged)
+            normalized["_next_candidate_id"] = max(next_id, self._next_id(normalized))
+            updated_at = self._write_row(connection, language, normalized)
+            normalized["updated_at"] = updated_at
+            counts = self._read_counts(connection)
+        del normalized["_next_candidate_id"]
+        if compact:
+            return {"updated_at": updated_at, "counts": counts}
+        return {"workspace": normalized, "counts": counts}
+
     def add_candidates(
         self,
         language: Language,

@@ -15,6 +15,7 @@ import httpx
 
 from anki_app.anki_csv import render_card, validate_template
 from anki_app.cards import Card, JapaneseGeneratedFields
+from anki_app.japanese_pitch import headword_accent
 from anki_app.main import DEFAULT_TEMPLATE, JAPANESE_TEMPLATE, PROJECT_DIR, app
 from anki_app.markdown_source import extract_candidates
 from anki_app.subtitle_library import SubtitleLibrary
@@ -104,7 +105,7 @@ class JapaneseTests(unittest.IsolatedAsyncioTestCase):
         card = response.json()[0]
         self.assertEqual(card["loanword_origin"], "relax")
         preview = (await self.client.post("/api/preview", json=card)).json()
-        self.assertIn('<div style="font-size:26px; font-weight:700;">リラックス</div>', preview["front"])
+        self.assertIn('<div style="font-size:26px; font-weight:700;">リラックスする</div>', preview["front"])
         self.assertIn('<div style="text-align:left; font-size:15px; line-height:1.6; color:#555;">[例] 家で<b>リラックスした</b>。</div>', preview["front"])
         self.assertNotIn("<rt>", preview["front"])
         self.assertNotIn("放松", preview["front"])
@@ -165,9 +166,56 @@ class JapaneseTests(unittest.IsolatedAsyncioTestCase):
 
     def test_adjective_rules_do_not_strip_lexical_kana(self):
         for original, expected in [("静かな", "静か"), ("便利だ", "便利"), ("一般的な", "一般的"),
+                                   ("どんなに", "どんなに"), ("こんなに", "こんなに"), ("楽に", "楽"),
                                    ("大きな", "大きな"), ("さかな", "さかな"), ("ような", "ような")]:
             fields = JapaneseGeneratedFields(**dict(JAPANESE_FIELDS, entry=original, entry_reading=original))
             self.assertEqual((fields.entry, fields.entry_reading), (expected, expected))
+
+    @patch.dict(os.environ, {"DEEPSEEK_API_KEY": "mock-only"})
+    @patch("anki_app.deepseek.httpx.post")
+    async def test_dictionary_pitch_uses_checked_headword_reading(self, post):
+        candidate = extract_candidates("**過酷な**条件だ。", "ja")[0]
+        fields = dict(JAPANESE_FIELDS, entry="過酷な", entry_reading="過酷[かこく]な", pitch="①",
+                      part_of_speech="二类形容词", example_reading="過酷[かこく]な条件[じょうけん]だ。")
+        post.return_value = completion(json.dumps({"cards": [fields]}))
+        response = await self.client.post("/api/generate", json={"candidates": [candidate.model_dump()]})
+        card, = response.json()
+        self.assertEqual((card["entry"], card["pitch"]), ("過酷", "⓪"))
+        card["pitch"] = "①"
+        preview = (await self.client.post("/api/preview", json=card)).json()
+        self.assertIn(">①</span>", preview["back"])
+        self.assertEqual(preview["suggested_pitch"], "⓪")
+
+    def test_pitch_ambiguity_and_accepted_variants(self):
+        self.assertEqual(headword_accent("複数", "複数[ふくすう]", "⓪"), "③")
+        self.assertEqual(headword_accent("美しい", "美[うつく]しい", "③"), "④")
+        self.assertEqual(headword_accent("考える", "考[かんが]える", "④"), "④")
+        self.assertEqual(headword_accent("はし", "はし", "未确认"), "未确认")
+        self.assertEqual(headword_accent("橋", "橋[はし]", "①"), "②")
+        self.assertEqual(headword_accent("一日", "一日[いちにち]", "⓪"), "⓪")
+        self.assertEqual(headword_accent("行う", "別[べつ]", "③"), "③")
+
+    @patch.dict(os.environ, {"DEEPSEEK_API_KEY": "mock-only"})
+    @patch("anki_app.deepseek.httpx.post")
+    async def test_separated_marks_share_one_card_and_keep_both_highlights(self, post):
+        items = extract_candidates("**どんなに**過酷なものになる**かを**", "ja")
+        term = " … ".join(item.term for item in items)
+        candidate = dict(items[0].model_dump(), term=term, preserve_example=True)
+        fields = dict(JAPANESE_FIELDS, entry="どんなに〜か", entry_reading="どんなに〜か",
+                      focus="どんなに", example_reading="どんなに過酷[かこく]なものになるかを",
+                      part_of_speech="间接疑问句型", meaning="程度疑问", inflection="", translation="会变得多么严酷")
+        post.return_value = completion(json.dumps({"cards": [fields]}))
+        response = await self.client.post("/api/generate", json={"candidates": [candidate]})
+        card, = response.json()
+        sent, = json.loads(post.call_args.kwargs["json"]["messages"][1]["content"])
+        self.assertEqual(sent["marks"], ["どんなに", "かを"])
+        self.assertEqual((card["focus"], card["pitch"]), (term, "未确认"))
+        preview = (await self.client.post("/api/preview", json=card)).json()
+        self.assertIn("<b>どんなに</b>過酷なものになる<b>かを</b>", preview["front"])
+        self.assertIn("<b>どんなに</b><ruby>過<rt>か</rt></ruby><ruby>酷<rt>こく</rt></ruby>なものになる<b>かを</b>", preview["back"])
+        exported = await self.client.post("/api/export", json={"cards": [card]})
+        row = next(csv.reader(io.StringIO(exported.content.decode("utf-8-sig"))))
+        self.assertEqual(row, [preview["front"], preview["back"]])
 
     def test_short_examples_and_marks_spanning_commas_stay_intact(self):
         self.assertEqual(extract_candidates("はい、**元気**です。", "ja")[0].example, "はい、元気です。")
@@ -219,7 +267,7 @@ class JapaneseTests(unittest.IsolatedAsyncioTestCase):
         for side in rows[0]:
             self.assertIn("background-color:var(--ja-paper,#fbfbf7)", side)
             self.assertIn(".nightMode,.night_mode", side)
-        self.assertIn('<div style="font-size:26px; font-weight:700;">リラックス</div>', preview["front"])
+        self.assertIn('<div style="font-size:26px; font-weight:700;">リラックスする</div>', preview["front"])
         self.assertIn(f'[例] {candidate.example.replace("リラックスして", "<b>リラックスして</b>")}', preview["front"])
         self.assertIn("リラックスする</div>", preview["back"])
         self.assertIn("<ruby>字<rt>じ</rt></ruby><ruby>幕<rt>まく</rt></ruby>", preview["back"])
@@ -230,16 +278,6 @@ class JapaneseTests(unittest.IsolatedAsyncioTestCase):
         for text in ("读音", "原文例句", "东京式音调", "中高型"):
             self.assertNotIn(text, preview["back"])
         self.assertIn("anki-ja.csv", exported.headers["content-disposition"])
-
-    def test_japanese_question_only_shortens_noun_suru_compounds(self):
-        for entry, headword in (
-            ("勉強する", "勉強"), ("遠回りする", "遠回り"), ("する", "する"),
-            ("こする", "こする"), ("愛する", "愛する"), ("何とかする", "何とかする"),
-        ):
-            with self.subTest(entry=entry):
-                front, _ = render_card(Card(language="ja", entry=entry, example=entry + "。"))
-                self.assertIn(f'font-weight:700;">{headword}</div>', front)
-                self.assertIn("[例] " + entry + "。", front)
 
     @patch.dict(os.environ, {"DEEPSEEK_API_KEY": "mock-only"})
     @patch("anki_app.image_ocr.httpx.post")

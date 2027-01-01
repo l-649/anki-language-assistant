@@ -12,13 +12,7 @@
 {% block body_attrs %}data-deepseek-ready="{{ 'true' if deepseek_ready else 'false' }}" data-batch-size="{{ batch_size }}"{% endblock %}
 
 {% block content %}
-  <div class="page-head">
-    <div class="page-title">
-      <h1>Anki 制卡</h1>
-      <p>集中整理{{ language_label }}生词，制作和导出记忆卡片。</p>
-    </div>
-  </div>
-
+  <h1 class="sr-only">Anki 制卡</h1>
   {{ reading_result("import", url_for("anki_page"), "材料阅读", learning_language) }}
   <div class="workbench">
     <aside class="sidebar" aria-labelledby="source-title">
@@ -144,6 +138,9 @@
         <div id="candidate-actions" class="candidate-actions" hidden>
           <div class="actions">
             <button id="generate-button" class="button primary" type="button" {% if not deepseek_ready %}disabled{% endif %}>AI 生成卡片</button>
+            {% if learning_language == "ja" %}
+            <button id="grammar-button" class="button" type="button" hidden>合成一张语法卡</button>
+            {% endif %}
             <button id="draft-button" class="button" type="button">创建草稿</button>
             <button id="remove-candidates" class="button subtle" type="button">移除所选</button>
           </div>
@@ -212,7 +209,7 @@
             <button id="audio-batch" class="button subtle-accent" type="button">批量生成发音</button>
             <button id="audio-cancel" class="button subtle" type="button" hidden>停止生成</button>
           </div>
-          <p class="field-help">取消勾选后，仅生成和打包词条发音。</p>
+          <p class="field-help">{% if learning_language == 'ja' %}词条使用 VOICEVOX Nemo，例句使用 DeepSeek。{% if not deepseek_ready %}配置 DeepSeek 后可生成新的例句发音。{% endif %}{% endif %}取消勾选后，仅生成和打包词条发音。</p>
         </div>
         <p id="audio-status" class="status" role="status" hidden></p>
 
@@ -234,7 +231,13 @@
             <div class="card-fields">
               <label>{{ material_label }}词条 <input type="text" name="entry" maxlength="240" lang="{{ learning_language }}"></label>
               {% if learning_language == "ja" %}
-              <label>东京式音调 <input type="text" name="pitch" maxlength="240"></label>
+              <div>
+                <div class="label-inline">
+                  <label for="card-pitch">东京式音调</label>
+                  <button id="apply-pitch" class="link-button" type="button" hidden></button>
+                </div>
+                <input id="card-pitch" type="text" name="pitch" maxlength="240">
+              </div>
               <label>词条注音 <input type="text" name="entry_reading" maxlength="8000" lang="ja"></label>
               <label>外来词词源 <input type="text" name="loanword_origin" maxlength="240"></label>
               {% else %}
@@ -272,14 +275,16 @@
             <div class="audio-preview">
               <span class="field-help">词条发音</span>
               <span id="entry-audio-label" class="field-help">待生成</span>
+              <button id="entry-audio-retry" type="button" class="link-button" hidden>重试加载</button>
               <button id="entry-rerecord" type="button" class="link-button" aria-label="重新生成词条发音" hidden>重新生成</button>
-              <audio id="entry-audio" aria-label="词条发音" controls preload="none" hidden></audio>
+              <audio id="entry-audio" aria-label="词条发音" controls preload="metadata" hidden></audio>
             </div>
             <div class="audio-preview">
               <span class="field-help">例句发音</span>
               <span id="example-audio-label" class="field-help">待生成</span>
+              <button id="example-audio-retry" type="button" class="link-button" hidden>重试加载</button>
               <button id="example-rerecord" type="button" class="link-button" aria-label="重新生成例句发音" hidden>重新生成</button>
-              <audio id="example-audio" aria-label="例句发音" controls preload="none" hidden></audio>
+              <audio id="example-audio" aria-label="例句发音" controls preload="metadata" hidden></audio>
             </div>
           </div>
         </div>

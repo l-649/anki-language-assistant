@@ -13,9 +13,10 @@ from weakref import WeakValueDictionary
 from .cards import Card
 from .deepseek import Voice, synthesize_speech
 from .furigana import annotate_text, ruby_parts
-from .japanese_pitch import Accent, parse_accent, pitch_filter
+from .japanese_pitch import Accent, check_pitch, parse_accent
 from .languages import Language
 from .speech_quality import UnusableClip, read_pcm, speech_text, speech_window
+from .voicevox import synthesize_headword
 
 
 AUDIO_FILENAME = re.compile(r"anki-tts-[a-f0-9]{64}\.mp3")
@@ -47,33 +48,19 @@ def card_audio_texts(card: Card, *, include_example: bool = True) -> dict[str, s
     return texts
 
 
-def _entry_accent(card: Card, kind: str, text: str) -> Accent | None:
-    if card.language == "ja" and kind == "entry":
-        return parse_accent(text, card.pitch)
-    return None
-
-
 def _to_mp3(wav: bytes, ffmpeg: str, text: str, accent: Accent | None = None) -> bytes:
     """Convert synthesized WAV to widely supported Anki media."""
     start, end = speech_window(wav, text)
-    filters = f"atrim=start={start:.3f}:end={end:.3f},highpass=f=65,afftdn=nr=6:nf=-45"
-    adjustment = pitch_filter(*read_pcm(wav), accent) if accent else ""
-
-    def encode(chain: str):
-        return subprocess.run(
+    if accent:
+        check_pitch(*read_pcm(wav), accent)
+    try:
+        response = subprocess.run(
             [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", "pipe:0",
-             "-af", chain, "-codec:a", "libmp3lame", "-q:a", "5", "-f", "mp3", "pipe:1"],
+             "-af", f"atrim=start={start:.3f}:end={end:.3f}",
+             "-codec:a", "libmp3lame", "-b:a", "128k", "-f", "mp3", "pipe:1"],
             input=wav, capture_output=True, check=True, timeout=60,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-
-    try:
-        try:
-            response = encode(f"{adjustment},{filters}" if adjustment else filters)
-        except subprocess.CalledProcessError as error:
-            if not adjustment or b"No such filter" not in (error.stderr or b""):
-                raise
-            response = encode(filters)
     except (OSError, subprocess.SubprocessError) as error:
         raise AudioCacheError("无法转换发音音频，请检查 FFmpeg 后重试。") from error
     if not response.stdout:
@@ -92,7 +79,20 @@ def _generate_clip(text: str, voice: Voice, ffmpeg: str, accent: Accent | None) 
             retry = False
 
 
-def _save(path: Path, data: bytes) -> None:
+def narration_clip(text: str, language: Language, voice: Voice, ffmpeg: str) -> bytes:
+    """Preserve paragraph pauses while using the card player's Japanese readings."""
+    spoken = "\n".join(_spoken_text(line, "", language) for line in text.splitlines())
+    return _generate_clip(spoken, voice, ffmpeg, None)
+
+
+def _generate_voicevox(text: str, voice: Voice, ffmpeg: str, accent: Accent | None) -> bytes:
+    try:
+        return _to_mp3(synthesize_headword(text, voice, accent), ffmpeg, text)
+    except UnusableClip as error:
+        raise AudioCacheError(f"VOICEVOX 音频校验失败：{error}。请检查读音或更换音色。", 502) from error
+
+
+def save_audio(path: Path, data: bytes) -> None:
     temporary = NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False)
     try:
         with temporary:
@@ -108,8 +108,14 @@ class AudioCache:
         self._locks = WeakValueDictionary()
         self._locks_guard = Lock()
 
-    def _filename(self, text: str, language: Language, voice: Voice, accent: Accent | None) -> str:
-        key = ["deepseek-mp3-v1", language, voice, text]
+    def _filename(
+        self, text: str, language: Language, voice: Voice, accent: Accent | None, *,
+        legacy: bool = False, voicevox: bool = False,
+    ) -> str:
+        version = "deepseek-mp3-v1" if legacy else "deepseek-mp3-v2"
+        if voicevox:
+            version = "voicevox-nemo-mp3-v1"
+        key = [version, language, voice, text]
         if accent:
             key.append(f"tokyo-v1-{accent.drop}")
         identity = json.dumps(key, ensure_ascii=False)
@@ -140,31 +146,76 @@ class AudioCache:
                 pass
         return filename if self.media_path(filename) else None
 
-    def card_status(self, card: Card, voice: Voice, *, include_example: bool = True) -> dict[str, str | None]:
+    def lookup_card(
+        self, card: Card, voice: Voice, *, include_example: bool = True,
+    ) -> tuple[dict[str, str | None], list[str]]:
+        """Keep old recordings playable and exportable until their replacement succeeds."""
         status = {}
+        legacy = []
         for kind, text in card_audio_texts(card, include_example=include_example).items():
-            accent = _entry_accent(card, kind, text)
-            filename = self._filename(text, card.language, voice, accent)
-            status[kind] = self._current(filename) if text else None
-        return status
+            status[kind], missing = self._clip_status(card, kind, text, voice)
+            if status[kind] and missing:
+                legacy.append(kind)
+        return status, legacy
+
+    def _clip_status(self, card: Card, kind: str, text: str, voice: Voice) -> tuple[str | None, str | None]:
+        if not text:
+            return None, None
+        is_voicevox = card.language == "ja" and kind == "entry"
+        accent = parse_accent(text, card.pitch, for_synthesis=True) if is_voicevox else None
+        filename = self._filename(text, card.language, voice, accent, voicevox=is_voicevox)
+        current = self._current(filename)
+        if current:
+            return current, None
+        old_accent = parse_accent(text, card.pitch) if is_voicevox else None
+        if is_voicevox:
+            old = self._current(self._filename(text, card.language, voice, old_accent))
+            if old:
+                return old, filename
+        return self._current(self._filename(text, card.language, voice, old_accent, legacy=True)), filename
+
+    def card_status(self, card: Card, voice: Voice, *, include_example: bool = True) -> dict[str, str | None]:
+        return self.lookup_card(card, voice, include_example=include_example)[0]
+
+    def inspect_cards(
+        self, cards: list[Card], voice: Voice, *, include_example: bool = True,
+    ) -> list[dict[str, object]]:
+        """Report playable audio filenames and clips that still need generation."""
+        items: list[dict[str, object]] = []
+        for card in cards:
+            audio: dict[str, str | None] = {}
+            missing: list[str] = []
+            keys: dict[str, str] = {}
+            for kind, text in card_audio_texts(card, include_example=include_example).items():
+                audio[kind], filename = self._clip_status(card, kind, text, voice)
+                if filename:
+                    missing.append(kind)
+                    keys[kind] = filename
+            items.append({"audio": audio, "missing": missing, "keys": keys})
+        return items
 
     def generate_card(
         self, card: Card, voice: Voice, ffmpeg: str | None, *, include_example: bool = True,
-        regenerate: str | None = None,
+        regenerate: str | None = None, part: str | None = None,
     ) -> dict[str, str | None]:
+        if regenerate and part and regenerate != part:
+            raise AudioCacheError("指定重录与发音片段参数不一致。", 400)
+        target = regenerate or part
         texts = card_audio_texts(card, include_example=include_example)
-        if not any(texts.values()) or (regenerate and not texts.get(regenerate)):
+        if not any(texts.values()) or (target and not texts.get(target)):
             raise AudioCacheError("请先填写需要朗读的词条或例句。", 400)
         for kind, text in texts.items():
-            if text and (not regenerate or regenerate == kind):
-                accent = _entry_accent(card, kind, text)
-                self._ensure(text, card.language, voice, ffmpeg, accent, refresh=bool(regenerate))
+            if text and (not target or target == kind):
+                is_voicevox = card.language == "ja" and kind == "entry"
+                accent = parse_accent(text, card.pitch, for_synthesis=True) if is_voicevox else None
+                self._ensure(text, card.language, voice, ffmpeg, accent, refresh=bool(regenerate), voicevox=is_voicevox)
         return self.card_status(card, voice, include_example=include_example)
 
     def _ensure(
-        self, text: str, language: Language, voice: Voice, ffmpeg: str | None, accent: Accent | None, *, refresh: bool,
+        self, text: str, language: Language, voice: Voice, ffmpeg: str | None, accent: Accent | None, *,
+        refresh: bool, voicevox: bool,
     ) -> None:
-        filename = self._filename(text, language, voice, accent)
+        filename = self._filename(text, language, voice, accent, voicevox=voicevox)
         # Hold a strong reference while waiting or recording. Idle locks expire automatically.
         with self._locks_guard:
             clip_lock = self._locks.setdefault(filename, Lock())
@@ -177,13 +228,16 @@ class AudioCache:
                 self.folder.mkdir(parents=True, exist_ok=True)
             except OSError as error:
                 raise AudioCacheError("无法创建本地发音缓存目录。", 507) from error
-            data = _generate_clip(text, voice, ffmpeg, accent)
+            if voicevox:
+                data = _generate_voicevox(text, voice, ffmpeg, accent)
+            else:
+                data = _generate_clip(text, voice, ffmpeg, accent)
             try:
                 if refresh:
                     updated = f"anki-tts-{hashlib.sha256(data).hexdigest()}.mp3"
-                    _save(self.folder / updated, data)
-                    _save(self.folder / (filename + ".current"), updated.encode("ascii"))
+                    save_audio(self.folder / updated, data)
+                    save_audio(self.folder / (filename + ".current"), updated.encode("ascii"))
                 else:
-                    _save(self.folder / filename, data)
+                    save_audio(self.folder / filename, data)
             except OSError as error:
                 raise AudioCacheError("无法保存发音音频，请检查磁盘空间和读写权限。", 507) from error

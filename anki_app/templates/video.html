@@ -5,23 +5,17 @@
 {% block title %}{% if saved_id is not none %}语料文档{% else %}视频字幕{% endif %} · {{ app_name }}{% endblock %}
 
 {% block scripts %}
+  <script src="{{ static_url('narration.js') }}" defer></script>
   <script src="{{ static_url('video.js') }}" defer></script>
 {% endblock %}
 
 {% block content %}
-  <div class="page-head">
-    <div class="page-title">
-      {% if saved_id is not none %}
-        <h1>语料文档</h1>
-      {% else %}
-        <h1>视频字幕</h1>
-        <p>提取{{ material_label }}字幕或转写语音，整理为可标词的学习材料。</p>
-      {% endif %}
-    </div>
-    {% if saved_id is not none %}
+  <h1 class="sr-only">{{ '语料文档' if saved_id is not none else '视频字幕' }}</h1>
+  {% if saved_id is not none %}
+    <div class="page-actions">
       <a class="button" href="{{ url_for('video_library_page') }}">返回语料库</a>
-    {% endif %}
-  </div>
+    </div>
+  {% endif %}
 
   <div{% if saved_id is none %} class="workbench"{% endif %}>
     {% if saved_id is none %}
@@ -162,6 +156,21 @@
         <p id="video-save-status" class="status" role="status" hidden></p>
         <div id="video-anki-feedback" class="anki-feedback" hidden><span role="status"></span><a href="{{ url_for('anki_page') }}#candidate-title">查看清单 →</a></div>
 
+        <div id="narration" class="narration" role="group" aria-label="文档朗读" hidden>
+          <div class="actions">
+            <label for="narration-voice">朗读</label>
+            <select id="narration-voice" aria-label="朗读音色">
+              <option value="stella">女声</option>
+              <option value="tide">男声</option>
+            </select>
+            <button id="narration-generate" class="button small subtle-accent" type="button">生成朗读音频</button>
+            <button id="narration-stop" class="button small" type="button" hidden>暂停生成</button>
+          </div>
+          <button id="narration-play" class="button small subtle-accent" type="button" hidden>播放朗读</button>
+          <audio id="narration-player" aria-label="文档朗读播放器" controls preload="none" hidden></audio>
+          <span id="narration-status" class="field-help" role="status"></span>
+          <button id="narration-delete" class="button small ghost" type="button" hidden>删除音频</button>
+        </div>
         {{ reading_editor("video", learning_language) }}
         <pre id="video-preview" class="video-preview" tabindex="0" aria-label="字幕版文档内容" hidden></pre>
       </section>

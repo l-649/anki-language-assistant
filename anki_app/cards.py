@@ -12,6 +12,22 @@ ShortText = Annotated[str, Field(max_length=240)]
 LongText = Annotated[str, Field(max_length=8000)]
 
 
+def japanese_focus_ranges(example: str, focus: str) -> list[tuple[int, int]]:
+    """Match a literal mark first, then a learner's ordered, separated marks."""
+    if not focus:
+        return []
+    parts = [focus] if focus in example else focus.split(" … ")
+    ranges = []
+    end = 0
+    for part in parts:
+        start = example.find(part, end)
+        if start < 0 or not part:
+            return []
+        end = start + len(part)
+        ranges.append((start, end))
+    return ranges
+
+
 class Candidate(BaseModel):
     """A bold vocabulary item extracted from Markdown with surrounding context."""
 
@@ -86,6 +102,9 @@ class JapaneseGeneratedFields(BaseModel):
     @model_validator(mode="after")
     def normalize_headword(self) -> "JapaneseGeneratedFields":
         """Only strip a copula attached to an adjectival stem, never a lexical kana."""
+        # UniDic also parses the lexical adverbs どんなに etc. as stem + だ.
+        if self.entry in {"こんなに", "そんなに", "あんなに", "どんなに"}:
+            return self
         if not self.entry.endswith(("な", "だ", "に", "で", "なら")):
             return self
         tokens = japanese_tokens(self.entry)

@@ -1,6 +1,6 @@
 "use strict";
 
-function setupReadingCopy(canvas) {
+function setupReadingCopy(canvas, getBlock) {
   if (canvas.lang !== "ja") return;
   document.addEventListener("copy", (event) => {
     if (!event.clipboardData || !canvas.classList.contains("has-furigana")) return;
@@ -12,8 +12,9 @@ function setupReadingCopy(canvas) {
     const passages = [];
     for (const paragraph of canvas.children) {
       if (!range.intersectsNode(paragraph)) continue;
-      const { fullPlain, plainStart, plainEnd } = AppCommon.getPlainSelectionOffsets(paragraph, range);
-      if (plainEnd > plainStart) passages.push(fullPlain.slice(plainStart, plainEnd));
+      const { plainStart, plainEnd } = AppCommon.getPlainSelectionOffsets(paragraph, range);
+      const block = getBlock(Number(paragraph.dataset.blockIdx));
+      if (plainEnd > plainStart) passages.push(block.plain.slice(plainStart, plainEnd));
     }
     if (!passages.length) return;
     event.clipboardData.setData("text/plain", passages.join("\n\n"));
@@ -105,7 +106,7 @@ function setupTapMarking(panel, canvas, markButton, getBlock, applyMark) {
     return rects;
   }
 
-  function findCharacter(event, paragraph) {
+  function findCharacter(event, paragraph, fullPlain) {
     const x = event.clientX;
     const y = event.clientY;
     const caret = document.caretPositionFromPoint?.(x, y);
@@ -120,7 +121,7 @@ function setupTapMarking(panel, canvas, markButton, getBlock, applyMark) {
       boundary.setStart(node, caret?.offset ?? range.startOffset);
       boundary.collapse(true);
     }
-    const { fullPlain, plainStart, plainEnd } = AppCommon.getPlainSelectionOffsets(paragraph, boundary);
+    const { plainStart, plainEnd } = AppCommon.getPlainSelectionOffsets(paragraph, boundary);
     const candidates = new Set();
     if (ruby) {
       for (let i = plainStart; i < plainEnd; i++) candidates.add(i);
@@ -217,12 +218,13 @@ function setupTapMarking(panel, canvas, markButton, getBlock, applyMark) {
   canvas.addEventListener("click", (event) => {
     if (!active) return;
     event.stopImmediatePropagation();
-    const paragraph = event.target.closest("[data-block-idx]");
+    const paragraph = event.target.closest(".reading-para, .reading-heading");
     if (!paragraph || !canvas.contains(paragraph) || pending) return;
     const blockIdx = Number(paragraph.dataset.blockIdx);
     const block = getBlock(blockIdx);
-    const char = findCharacter(event, paragraph);
-    if (!char || !block?.charMap.length) return;
+    if (!block?.plain) return;
+    const char = findCharacter(event, paragraph, block.plain);
+    if (!char) return;
     if (!anchor) {
       anchor = { ...char, blockIdx };
       retry.disabled = false;
@@ -233,7 +235,7 @@ function setupTapMarking(panel, canvas, markButton, getBlock, applyMark) {
       const mark = AppCommon.getReadingMark(blockIdx, block, start, end);
       if (!mark) return;
       pending = { blockIdx, start: mark.previewStart, end: mark.previewEnd, mark };
-      const text = block.segments.map((seg) => seg.plain).join("").slice(pending.start, pending.end);
+      const text = block.plain.slice(pending.start, pending.end);
       instructions.textContent = `「${text}」`;
       markButton.textContent = mark.insideBold ? "取消该标词" : "确认标词";
       markButton.disabled = false;

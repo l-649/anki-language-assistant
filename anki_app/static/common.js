@@ -5,7 +5,6 @@ const AppCommon = (() => {
   const THEME_STORAGE_KEY = "anki-theme";
   const FURIGANA_STORAGE_KEY = "anki-ja-furigana";
   const KANJI_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff々〆〇ヶ]/;
-  const furiganaCache = new Map();
   const learningLanguage = document.body.dataset.learningLanguage === "ja" ? "ja" : "en";
   const materialLabel = learningLanguage === "ja" ? "日文" : "英文";
   const countUnit = learningLanguage === "ja" ? "字" : "词";
@@ -435,13 +434,15 @@ const AppCommon = (() => {
 
   async function saveAnkiWorkspace(workspace, {
     language = learningLanguage, expectedUpdatedAt = null, keepalive = false, compact = false, positionOnly = false,
+    patch = null,
   } = {}) {
+    const isPatch = Boolean(patch) && !positionOnly;
     const path = positionOnly ? "/api/workspace/position" : compact ? "/api/workspace?compact=true" : "/api/workspace";
-    const changes = positionOnly ? { activeId: workspace.activeId } : workspace;
+    const changes = positionOnly ? { activeId: workspace.activeId } : isPatch ? patch : workspace;
     const data = await workspaceRequest(
       path,
       {
-        method: "PUT",
+        method: isPatch ? "PATCH" : "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...changes, language, expected_updated_at: expectedUpdatedAt }),
         keepalive,
@@ -519,7 +520,7 @@ const AppCommon = (() => {
     try {
       let saved;
       if (saveSelected) {
-        saved = await saveSelected(markdownForm(title, markdown));
+        saved = await saveSelected();
         if (!saved) return;
         updateLanguageCounts(saved.counts);
       } else {
@@ -576,36 +577,35 @@ const AppCommon = (() => {
     return spans;
   }
 
-  function getCachedFurigana(text) {
-    if (learningLanguage !== "ja" || !text) return null;
-    if (!KANJI_RE.test(text)) return [{ start: 0, end: text.length, base: text, reading: "" }];
-    return furiganaCache.get(text) || null;
-  }
-
-  async function fetchFuriganaBlocks(blocks) {
-    if (learningLanguage !== "ja" || !Array.isArray(blocks) || !blocks.length) return false;
-    const missing = [];
-    const seen = new Set();
-    for (const block of blocks) {
-      if (!block || !KANJI_RE.test(block) || furiganaCache.has(block) || seen.has(block)) continue;
-      seen.add(block);
-      missing.push(block);
+  async function fetchFuriganaBlocks(blocks, furiganaCache, signal) {
+    const current = new Set(blocks);
+    for (const text of furiganaCache.keys()) {
+      if (!current.has(text)) furiganaCache.delete(text);
     }
-    if (!missing.length) return false;
-
-    const batchSize = 400;
+    // Match the API's character limit as well as the paragraph count.
+    const maxChars = 200000;
+    const missing = [...current].filter((text) =>
+      text.length <= maxChars && KANJI_RE.test(text) && !furiganaCache.has(text)
+    );
     let updated = false;
-    for (let i = 0; i < missing.length; i += batchSize) {
-      const chunk = missing.slice(i, i + batchSize);
+    for (let i = 0; i < missing.length;) {
+      const chunk = [];
+      let chars = 0;
+      while (i < missing.length && chunk.length < 400 && chars + missing[i].length <= maxChars) {
+        chars += missing[i].length;
+        chunk.push(missing[i++]);
+      }
       const data = await requestJson(
         "/api/furigana",
         {
           method: "POST",
+          signal,
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ blocks: chunk }),
         },
         "无法生成假名注音。"
       );
+      if (signal.aborted) return false;
       const annotated = Array.isArray(data?.blocks) ? data.blocks : [];
       for (let j = 0; j < chunk.length; j += 1) {
         const source = chunk[j];
@@ -631,8 +631,16 @@ const AppCommon = (() => {
     const sliceStart = offsetInBlock;
     const sliceEnd = offsetInBlock + text.length;
     let cursor = sliceStart;
-    for (const span of furiganaSpans) {
-      if (span.end <= sliceStart) continue;
+    // Find the first overlapping reading without rescanning earlier marks.
+    let low = 0;
+    let high = furiganaSpans.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (furiganaSpans[mid].end <= sliceStart) low = mid + 1;
+      else high = mid;
+    }
+    for (let i = low; i < furiganaSpans.length; i++) {
+      const span = furiganaSpans[i];
       if (span.start >= sliceEnd) break;
       if (span.start > cursor) {
         container.append(document.createTextNode(text.slice(cursor - sliceStart, span.start - sliceStart)));
@@ -681,37 +689,47 @@ const AppCommon = (() => {
   }
 
   function getPlainSelectionOffsets(container, range) {
-    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-    let fullPlain = "";
-    let node;
-    while ((node = walker.nextNode())) {
-      if (node.parentElement?.closest("rt, rp")) continue;
-      fullPlain += node.nodeValue;
-    }
     return {
-      fullPlain,
       plainStart: plainOffsetAt(container, range.startContainer, range.startOffset),
       plainEnd: plainOffsetAt(container, range.endContainer, range.endOffset),
     };
   }
 
-  function getReadingMark(blockIdx, block, start, end) {
-    if (start < 0 || start >= end || end > block.charMap.length) return null;
-    let cutStart = block.charMap[start].start;
-    let cutEnd = block.charMap[end - 1].end;
-    const insideBold = block.segments.find(
-      (seg) => seg.kind === "bold" && cutStart >= seg.innerStart && cutEnd <= seg.innerEnd
-    );
-    for (const seg of block.segments) {
-      if (seg.kind !== "bold" || seg.rawStart >= cutEnd || seg.rawEnd <= cutStart) continue;
-      cutStart = Math.min(cutStart, seg.rawStart);
-      cutEnd = Math.max(cutEnd, seg.rawEnd);
+  function getReadingRange(block, plainStart, plainEnd) {
+    function sourceOffset(segment, position) {
+      const offset = position - segment.plainStart;
+      let raw = segment.innerStart + offset;
+      if (segment.escapes) {
+        for (const escape of segment.escapes) {
+          if (escape >= offset) break;
+          raw++;
+        }
+      }
+      return raw;
     }
-    let previewStart = start;
-    let previewEnd = end;
-    while (previewStart > 0 && block.charMap[previewStart - 1].start >= cutStart) previewStart--;
-    while (previewEnd < block.charMap.length && block.charMap[previewEnd].end <= cutEnd) previewEnd++;
-    return { blockIdx, block, cutStart, cutEnd, insideBold, previewStart, previewEnd };
+
+    const opening = block.segments.find((seg) => seg.plainStart + seg.plain.length > plainStart);
+    const closing = block.segments.find((seg) => seg.plainStart + seg.plain.length >= plainEnd);
+    return {
+      opening, closing,
+      start: sourceOffset(opening, plainStart),
+      end: sourceOffset(closing, plainEnd),
+    };
+  }
+
+  function getReadingMark(blockIdx, block, start, end) {
+    if (start < 0 || start >= end || end > block.plain.length) return null;
+    const range = getReadingRange(block, start, end);
+    const { opening, closing } = range;
+    // Include entire overlapping marks so their delimiters stay balanced.
+    return {
+      blockIdx, block,
+      cutStart: opening.marker ? opening.rawStart : range.start,
+      cutEnd: closing.marker ? closing.rawEnd : range.end,
+      insideBold: opening === closing && opening.marker ? opening : undefined,
+      previewStart: opening.marker ? opening.plainStart : start,
+      previewEnd: closing.marker ? closing.plainStart + closing.plain.length : end,
+    };
   }
 
   function initClientSession() {
@@ -759,10 +777,10 @@ const AppCommon = (() => {
     sendToAnki,
     isFuriganaEnabled,
     setFuriganaEnabled,
-    getCachedFurigana,
     fetchFuriganaBlocks,
     appendTextWithFurigana,
     getPlainSelectionOffsets,
+    getReadingRange,
     getReadingMark,
   };
 })();

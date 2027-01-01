@@ -6,8 +6,8 @@ import re
 from html import escape
 from string import Template
 
-from .cards import Card
-from .furigana import display_runs, japanese_tokens, ruby_parts
+from .cards import Card, japanese_focus_ranges
+from .furigana import display_runs, ruby_parts
 from .japanese_pitch import display_accent
 from .languages import Language, LANGUAGE_LABELS
 
@@ -281,11 +281,14 @@ def render_ruby(annotated: str, *, plain: str | None = None, focus: str = "") ->
                 output.append(escape_field(base[left:right]))
         return "".join(output)
 
-    start = text.find(focus) if focus else -1
-    if start < 0:
-        return render_range(0, len(text))
-    end = start + len(focus)
-    return render_range(0, start) + "<b>" + render_range(start, end) + "</b>" + render_range(end, len(text))
+    output = []
+    cursor = 0
+    for start, end in japanese_focus_ranges(text, focus):
+        output.append(render_range(cursor, start))
+        output.append("<b>" + render_range(start, end) + "</b>")
+        cursor = end
+    output.append(render_range(cursor, len(text)))
+    return "".join(output)
 
 
 def _sound(filename: str | None) -> str:
@@ -311,21 +314,6 @@ def _use_loanword_as_headword(entry: str, loanword_origin: str) -> bool:
     )
 
 
-def _japanese_question_headword(entry: str) -> str:
-    """Use the noun as the recall cue for a compound like 勉強する."""
-    if not entry.endswith("する"):
-        return entry
-    tokens = japanese_tokens(entry)
-    if (
-        len(tokens) > 1
-        and tokens[-1].surface == "する"
-        and tokens[-1].feature.cType == "サ行変格"
-        and all(token.feature.pos1 == "名詞" for token in tokens[:-1])
-    ):
-        return entry.removesuffix("する").rstrip()
-    return entry
-
-
 def render_card(card: Card, *, entry_audio: str | None = None, example_audio: str | None = None) -> tuple[str, str]:
     """Render the established HTML layout, optionally adding Anki sound references."""
     if card.language == "ja":
@@ -345,8 +333,8 @@ def render_card(card: Card, *, entry_audio: str | None = None, example_audio: st
         annotated_example = render_ruby(card.example_reading, plain=example, focus=card.focus)
         return (
             JAPANESE_FRONT.substitute(
-                entry=escape_field(_japanese_question_headword(entry)),
-                plain_example=highlight_example(example, card.focus, whole_words=False),
+                entry=escape_field(entry),
+                plain_example=render_ruby("", plain=example, focus=card.focus),
             ) + JAPANESE_CARD_STYLE,
             JAPANESE_BACK.substitute(
                 header_row=_playback_row(back_header, entry_audio, centered=True),

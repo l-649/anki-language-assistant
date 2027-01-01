@@ -5,6 +5,7 @@
     $,
     showStatus,
     postJson,
+    requestJson,
     formatFileSize,
     countBoldTerms,
     toggleMarkdownBold,
@@ -22,7 +23,14 @@
   } = AppCommon;
 
   const deepseekReady = document.body.dataset.deepseekReady === "true";
+  const entryAudioReady = learningLanguage === "ja" || deepseekReady;
   const batchSize = Number(document.body.dataset.batchSize) || 8;
+  const AUDIO_CONCURRENCY = 2;
+  const GENERATE_CONCURRENCY = 2;
+  const audioPayloadFields = ["language", "entry", "entry_reading", "pitch", "example", "example_reading"];
+  const grammarButton = $("grammar-button");
+  const pitchButton = $("apply-pitch");
+  const markSeparator = " … ";
   const deckPreferenceKey = languageStorageKey("anki-target-deck-v1");
   const pasteDraftKey = languageStorageKey("anki-paste-draft-v1");
   const unsentWorkspaceKey = languageStorageKey("anki-unsent-workspace-v1");
@@ -56,7 +64,8 @@
     cancelAudio: false,
   };
 
-  let previewRevision = 0;
+  let previewRequest = null;
+  let audioRevision = 0;
   let previewTimer = null;
   let extractAbortController = null;
   let markdownDropzone = null;
@@ -70,10 +79,13 @@
   let workspaceBase = null;
   let workspaceConflict = null;
   let saveChain = Promise.resolve();
+  let activeAudioState = { id: null, entry: null, example: null };
+  let previewAudioInput = null;
+  const previewClips = new Map();
 
   function workspaceSnapshot() {
     return {
-      candidates: state.candidates,
+      candidates: state.candidates.map((item) => ({ ...item })),
       selected: [...state.selected],
       cards: Array.from(state.cards, ([id, card]) => [id, { ...card }]),
       generated: [...state.generated],
@@ -193,8 +205,20 @@
       sessionStorage.setItem(unsentWorkspaceKey, JSON.stringify({ base: workspaceBase, local: snapshot }));
     } catch {}
     if (savingWorkspace || workspaceConflict || !pendingSave) return;
+    const positionOnly = onlyPositionChanged();
+    const diff = positionOnly ? null : diffAnkiWorkspace(workspaceBase, snapshot);
+    if (diff?.empty) return;
+    const patchKeys = diff ? Object.keys(diff.patch) : [];
+    const usePositionOnly = positionOnly || (
+      patchKeys.length === 1 && patchKeys[0] === "activeId"
+      && Boolean(workspaceBase?.updated_at) && state.cards.has(snapshot.activeId)
+    );
     saveAnkiWorkspace(snapshot, {
-      expectedUpdatedAt: workspaceBase.updated_at, keepalive: true, compact: true, positionOnly: onlyPositionChanged(),
+      expectedUpdatedAt: workspaceBase.updated_at,
+      keepalive: true,
+      compact: true,
+      positionOnly: usePositionOnly,
+      patch: usePositionOnly ? null : (diff?.patch || null),
     })
       .catch(() => {});
   }
@@ -232,9 +256,27 @@
           const positionOnly = onlyPositionChanged();
           const snapshot = positionOnly ? { ...workspaceBase, activeId: state.activeId } : workspaceSnapshot();
           const revision = saveRevision;
+          const diff = positionOnly ? null : diffAnkiWorkspace(workspaceBase, snapshot);
+          if (diff?.empty) {
+            savedRevision = revision;
+            state.workspaceSaved = revision === saveRevision;
+            if (state.workspaceSaved) clearUnsentWorkspace();
+            showStatus("workspace-storage-status");
+            $("workspace-retry-save").hidden = true;
+            return;
+          }
+          const patchKeys = diff ? Object.keys(diff.patch) : [];
+          const usePositionOnly = positionOnly || (
+            patchKeys.length === 1 && patchKeys[0] === "activeId"
+            && Boolean(workspaceBase?.updated_at) && state.cards.has(snapshot.activeId)
+          );
           try {
             const saved = await saveAnkiWorkspace(snapshot, {
-              expectedUpdatedAt: workspaceBase.updated_at, compact: true, positionOnly, keepalive: positionOnly,
+              expectedUpdatedAt: workspaceBase.updated_at,
+              compact: true,
+              positionOnly: usePositionOnly,
+              patch: usePositionOnly ? null : (diff?.patch || null),
+              keepalive: usePositionOnly,
             });
             workspaceBase = { ...snapshot, updated_at: saved.updated_at };
             state.lastUpdatedAt = saved.updated_at;
@@ -280,11 +322,11 @@
   function syncExportCleanupVisibility() {
     const cleanup = $("export-cleanup");
     if (!cleanup) return;
-    const remaining = state.lastExportedIds.filter(
-      (id) => state.cards.has(id) || state.candidates.some((item) => item.id === id)
-    );
-    state.lastExportedIds = remaining;
-    cleanup.hidden = remaining.length === 0;
+    if (state.lastExportedIds.length) {
+      const candidates = new Set(state.candidates.map((item) => item.id));
+      state.lastExportedIds = state.lastExportedIds.filter((id) => state.cards.has(id) || candidates.has(id));
+    }
+    cleanup.hidden = !state.lastExportedIds.length;
   }
 
   /* ---------- Utilities ---------- */
@@ -303,26 +345,32 @@
     }
   }
 
+  function focusRanges(text, focus) {
+    if (learningLanguage !== "ja") {
+      const match = buildFocusRegex(focus)?.exec(text);
+      return match ? [[match.index, match.index + match[0].length]] : [];
+    }
+    const parts = text.includes(focus) ? [focus] : focus.split(markSeparator);
+    const ranges = [];
+    let end = 0;
+    for (const part of parts) {
+      const start = text.indexOf(part, end);
+      if (!part || start < 0) return [];
+      end = start + part.length;
+      ranges.push([start, end]);
+    }
+    return ranges;
+  }
+
   function appendHighlightedText(container, text, focus) {
-    container.replaceChildren();
-    const regex = buildFocusRegex(focus);
-    if (!regex) {
-      container.textContent = text;
-      return;
+    let cursor = 0;
+    for (const [start, end] of focusRanges(text, focus)) {
+      const mark = document.createElement("mark");
+      mark.textContent = text.slice(start, end);
+      container.append(text.slice(cursor, start), mark);
+      cursor = end;
     }
-    const match = regex.exec(text);
-    if (!match) {
-      container.textContent = text;
-      return;
-    }
-    const before = text.slice(0, match.index);
-    const hit = match[0];
-    const after = text.slice(match.index + hit.length);
-    if (before) container.append(document.createTextNode(before));
-    const mark = document.createElement("mark");
-    mark.textContent = hit;
-    container.append(mark);
-    if (after) container.append(document.createTextNode(after));
+    container.append(text.slice(cursor));
   }
 
   function isCardComplete(card) {
@@ -339,6 +387,26 @@
 
   function selectedCandidates() {
     return state.candidates.filter((candidate) => state.selected.has(candidate.id));
+  }
+
+  function grammarInput() {
+    if (state.selected.size < 2) return null;
+    const items = selectedCandidates();
+    const first = items[0];
+    if (items.length < 2) return null;
+    if (items.some((item) => item.source !== first.source || item.example !== first.example)) return null;
+    const { example } = first;
+    const marks = items.map(({ term }) => ({ term, start: example.indexOf(term) }));
+    marks.sort((a, b) => a.start - b.start);
+    let end = 0;
+    for (const mark of marks) {
+      if (!mark.term || mark.term.includes(markSeparator) || mark.start < end) return null;
+      if (mark.start !== example.lastIndexOf(mark.term)) return null;
+      end = mark.start + mark.term.length;
+    }
+    const term = marks.map((mark) => mark.term).join(markSeparator);
+    if (term.length > 240 || example.includes(term)) return null;
+    return { ...first, term };
   }
 
   function importSummary(found, added) {
@@ -408,13 +476,13 @@
   }
 
   /* ---------- Controls & Candidate Rendering ---------- */
-  function syncControls() {
+  function syncControls(visible = filteredCandidates()) {
     const locked = state.busy || state.loadingWorkspace;
+    const audioLocked = locked || state.generatingAudio;
     $("workspace-keep-local").disabled = locked;
     $("workspace-keep-remote").disabled = locked;
     $("workspace-retry-save").disabled = locked;
     const total = state.candidates.length;
-    const visible = filteredCandidates();
     const visibleSelected = visible.filter((item) => state.selected.has(item.id)).length;
     const selectedCount = state.selected.size;
 
@@ -437,7 +505,7 @@
     const hasPasteText = Boolean($("paste-markdown").value.trim());
 
     $("mode-file").disabled = locked;
-    $("learning-language").disabled = locked;
+    $("learning-language").disabled = audioLocked;
     $("mode-paste").disabled = locked;
     $("file-read").disabled = locked || !hasMdFile;
     $("paste-read").disabled = locked || !hasPasteText;
@@ -455,6 +523,10 @@
     $("remove-candidates").disabled = locked || !selectedCount;
     $("draft-button").disabled = locked || !selectedCount;
     $("generate-button").disabled = locked || !selectedCount || !deepseekReady;
+    if (grammarButton) {
+      grammarButton.hidden = !grammarInput();
+      grammarButton.disabled = locked || !deepseekReady;
+    }
     $("card-fields").disabled = locked;
     $("add-card-button").disabled = locked;
     $("export-button").disabled = locked || !state.cards.size;
@@ -464,20 +536,24 @@
     $("export-transfer").disabled = packageDisabled;
     const clearExportedBtn = $("clear-exported");
     if (clearExportedBtn) clearExportedBtn.disabled = locked;
-    $("audio-voice").disabled = locked;
-    exampleAudio.disabled = locked;
-    const activeCard = state.cards.get(state.activeId);
-    $("audio-current").disabled = locked || !deepseekReady || !hasAudioText(activeCard);
-    $("entry-rerecord").disabled = locked || !deepseekReady;
-    $("example-rerecord").disabled = locked || !deepseekReady || !exampleAudio.checked;
-    $("audio-batch").disabled = locked || !deepseekReady || ![...state.cards.values()].some(hasAudioText);
+    $("audio-voice").disabled = audioLocked;
+    exampleAudio.disabled = audioLocked;
+    $("entry-rerecord").disabled = audioLocked || !entryAudioReady;
+    $("example-rerecord").disabled = audioLocked || !deepseekReady || !exampleAudio.checked;
+    $("audio-batch").disabled = audioLocked || ![...state.cards.values()].some(hasAudioText);
     $("audio-cancel").hidden = !state.generatingAudio;
     $("audio-cancel").disabled = state.cancelAudio;
 
-    const cardIds = [...state.cards.keys()];
-    const activeIndex = cardIds.indexOf(state.activeId);
+    syncActiveCardControls();
+  }
+
+  function syncActiveCardControls() {
+    const locked = state.busy || state.loadingWorkspace;
+    const audioLocked = locked || state.generatingAudio;
+    const activeIndex = $("active-card").selectedIndex;
+    $("audio-current").disabled = audioLocked || !hasAudioText(state.cards.get(state.activeId));
     $("prev-card").disabled = locked || activeIndex <= 0;
-    $("next-card").disabled = locked || activeIndex < 0 || activeIndex >= cardIds.length - 1;
+    $("next-card").disabled = locked || activeIndex < 0 || activeIndex >= state.cards.size - 1;
     $("regen-card").disabled = locked || !deepseekReady || !state.cards.has(state.activeId);
     $("remove-card").disabled = locked || !state.cards.has(state.activeId);
 
@@ -509,15 +585,12 @@
       term.lang = learningLanguage;
       wordLeft.append(term);
 
-      if (state.generated.has(candidate.id)) {
+      if (state.generated.has(candidate.id) || state.cards.has(candidate.id)) {
+        const generated = state.generated.has(candidate.id);
         const badge = document.createElement("span");
-        badge.className = "candidate-badge ai";
-        badge.textContent = "已生成";
-        wordLeft.append(badge);
-      } else if (state.cards.has(candidate.id)) {
-        const badge = document.createElement("span");
-        badge.className = "candidate-badge draft";
-        badge.textContent = "草稿";
+        badge.id = "candidate-badge-" + candidate.id;
+        badge.className = generated ? "candidate-badge ai" : "candidate-badge draft";
+        badge.textContent = generated ? "已生成" : "草稿";
         wordLeft.append(badge);
       }
 
@@ -546,7 +619,7 @@
     $("candidate-actions").hidden = empty;
     $("candidate-empty").hidden = !empty;
 
-    syncControls();
+    syncControls(visible);
   }
 
   /* ---------- Cards State & Editor ---------- */
@@ -556,6 +629,7 @@
       pitch: "",
       entry_reading: "",
       example_reading: "",
+      loanword_origin: "",
       ...Object.fromEntries(fieldNames.map((field) => [field, ""])),
       language: learningLanguage,
       entry: candidate.term,
@@ -571,17 +645,27 @@
     rememberWorkspace();
   }
 
+  const cardRows = new Map();
+
+  function updateCardLabel(id, card) {
+    const { option, index, pill } = cardRows.get(id);
+    const label = card.entry || "未填写词条";
+    option.textContent = `${index + 1} / ${state.cards.size} · ${label}`;
+    pill.lastElementChild.textContent = `${index + 1}. ${label}`;
+    pill.classList.toggle("complete", isCardComplete(card));
+  }
+
   function renderCardRail() {
-    const rail = $("card-rail");
-    rail.replaceChildren();
-    let idx = 0;
+    cardRows.clear();
+    const options = document.createDocumentFragment();
+    const rail = document.createDocumentFragment();
     for (const [id, card] of state.cards.entries()) {
-      idx += 1;
+      const option = new Option("", String(id), false, id === state.activeId);
+      options.append(option);
       const pill = document.createElement("button");
       pill.type = "button";
       pill.role = "option";
-      const complete = isCardComplete(card);
-      pill.className = "card-pill" + (complete ? " complete" : "");
+      pill.className = "card-pill";
       pill.setAttribute("aria-selected", "false");
       pill.dataset.cardId = String(id);
 
@@ -589,12 +673,13 @@
       dot.className = "pill-dot";
       dot.setAttribute("aria-hidden", "true");
 
-      const text = document.createElement("span");
-      text.textContent = `${idx}. ${card.entry || "未填写词条"}`;
-
-      pill.append(dot, text);
+      pill.append(dot, document.createElement("span"));
       rail.append(pill);
+      cardRows.set(id, { index: cardRows.size, option, pill });
+      updateCardLabel(id, card);
     }
+    $("active-card").replaceChildren(options);
+    $("card-rail").replaceChildren(rail);
   }
 
   function renderCardSummary() {
@@ -615,38 +700,130 @@
       hint.hidden = true;
       return;
     }
-    const regex = buildFocusRegex(card.focus.trim());
-    hint.hidden = Boolean(regex && regex.test(card.example));
+    hint.hidden = focusRanges(card.example, card.focus.trim()).length > 0;
   }
 
   function audioOptions() {
     return { voice_id: state.voiceId, include_example: exampleAudio.checked };
   }
 
+  function audioCardPayload(card) {
+    const payload = {};
+    for (const field of audioPayloadFields) {
+      payload[field] = card?.[field] || (field === "language" ? learningLanguage : "");
+    }
+    return payload;
+  }
+
+  function sameAudioCard(card, payload) {
+    if (!card || !payload) return false;
+    return audioPayloadFields.every(
+      (field) => (card[field] || (field === "language" ? learningLanguage : "")) === payload[field]
+    );
+  }
+
+  async function runConcurrent(items, limit, worker, shouldStop = () => false) {
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (!shouldStop()) {
+        const index = cursor++;
+        if (index >= items.length) break;
+        await worker(items[index], index);
+      }
+    });
+    await Promise.all(workers);
+  }
+
   function hasAudioText(card) {
-    return Boolean(card?.entry?.trim() || (exampleAudio.checked && card?.example?.trim()));
+    return Boolean((entryAudioReady && card?.entry?.trim()) ||
+      (deepseekReady && exampleAudio.checked && card?.example?.trim()));
+  }
+
+  function releasePreviewClip(kind) {
+    const clip = previewClips.get(kind);
+    if (!clip) return;
+    previewClips.delete(kind);
+    clip.request.abort();
+    const player = $(`${kind}-audio`);
+    player.onloadedmetadata = player.onerror = null;
+    player.pause();
+    if (clip.url) {
+      player.removeAttribute("src");
+      player.load();
+      URL.revokeObjectURL(clip.url);
+    }
+    $(`${kind}-audio-retry`).hidden = true;
+  }
+
+  async function loadPreviewClip(kind, filename) {
+    releasePreviewClip(kind);
+    const player = $(`${kind}-audio`);
+    const label = $(`${kind}-audio-label`);
+    const retry = $(`${kind}-audio-retry`);
+    const clip = { filename, request: new AbortController(), url: null };
+    previewClips.set(kind, clip);
+    player.hidden = true;
+    retry.hidden = true;
+    label.hidden = false;
+    label.textContent = "正在加载试听…";
+
+    function showLoadError() {
+      if (previewClips.get(kind) !== clip) return;
+      releasePreviewClip(kind);
+      player.hidden = true;
+      label.hidden = false;
+      label.textContent = "试听加载失败";
+      retry.hidden = false;
+    }
+
+    try {
+      // Request the small clip as an authenticated page resource. Some mobile
+      // players omit HTTP Basic credentials on their own media requests.
+      const response = await AppCommon.requireSuccess(await fetch(`/api/audio/${encodeURIComponent(filename)}`, {
+        credentials: "same-origin",
+        signal: clip.request.signal,
+      }));
+      const audio = await response.blob();
+      if (clip.request.signal.aborted) return;
+      if (!audio.size || audio.type !== "audio/mpeg") throw new Error("无效的试听音频。");
+      clip.url = URL.createObjectURL(audio);
+      player.onerror = showLoadError;
+      player.onloadedmetadata = () => {
+        if (!Number.isFinite(player.duration) || player.duration <= 0) {
+          showLoadError();
+          return;
+        }
+        player.hidden = false;
+        // Native controls display whole seconds, so show the true duration of short words.
+        label.hidden = player.duration >= 1;
+        label.textContent = label.hidden ? "" : `${player.duration.toFixed(2)} 秒`;
+      };
+      player.src = clip.url;
+      player.load();
+    } catch {
+      showLoadError();
+    }
   }
 
   function renderAudioPreview(audio = {}, card = state.cards.get(state.activeId), checking = false) {
+    activeAudioState = {
+      id: state.activeId,
+      entry: audio.entry || null,
+      example: audio.example || null,
+    };
     for (const kind of ["entry", "example"]) {
       const player = $(`${kind}-audio`);
       const label = $(`${kind}-audio-label`);
       const disabled = kind === "example" && !exampleAudio.checked;
       const filename = !disabled && audio[kind];
-      $(`${kind}-rerecord`).hidden = !filename || !deepseekReady;
+      $(`${kind}-rerecord`).hidden = !filename || !(kind === "entry" ? entryAudioReady : deepseekReady);
       if (filename) {
-        const source = `/api/audio/${encodeURIComponent(filename)}`;
-        if (player.getAttribute("src") !== source) player.src = source;
-        player.hidden = false;
-        label.hidden = true;
+        if (previewClips.get(kind)?.filename !== filename) loadPreviewClip(kind, filename);
       } else {
+        releasePreviewClip(kind);
+        $(`${kind}-audio-retry`).hidden = true;
         player.hidden = true;
         label.hidden = false;
-        if (player.hasAttribute("src")) {
-          player.pause();
-          player.removeAttribute("src");
-          player.load();
-        }
         label.textContent = disabled ? "已关闭" : !card?.[kind]?.trim() ? "待填写" : checking ? "查询缓存…" : "待生成";
       }
     }
@@ -654,25 +831,43 @@
 
   function schedulePreview(delay = 160) {
     clearTimeout(previewTimer);
-    const revision = ++previewRevision;
+    previewRequest?.abort();
+    if (pitchButton) pitchButton.hidden = true;
     const card = state.cards.get(state.activeId);
-    renderAudioPreview({}, card, Boolean(card));
+    const options = audioOptions();
+    const input = JSON.stringify([state.activeId, audioCardPayload(card), options]);
+    if (previewAudioInput !== input) {
+      previewAudioInput = input;
+      renderAudioPreview({}, card, Boolean(card));
+    }
     if (!card) return;
     updateFocusHint(card);
+    const request = new AbortController();
+    previewRequest = request;
     previewTimer = setTimeout(async () => {
+      const audioAtRequest = audioRevision;
       try {
-        const response = await postJson(`/api/preview?${new URLSearchParams(audioOptions())}`, card);
-        const preview = await response.json();
-        if (revision !== previewRevision) return;
+        const preview = await requestJson(`/api/preview?${new URLSearchParams(options)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(card),
+          signal: request.signal,
+        });
+        if (request.signal.aborted) return;
         // The server emits fixed card HTML and escapes all editable text.
         $("front-preview").innerHTML = preview.front;
         $("back-preview").innerHTML = preview.back;
-        renderAudioPreview(preview.audio, card);
+        if (pitchButton && preview.suggested_pitch) {
+          pitchButton.value = preview.suggested_pitch;
+          pitchButton.textContent = "采用词典音调 " + preview.suggested_pitch;
+          pitchButton.hidden = false;
+        }
+        if (audioAtRequest === audioRevision) renderAudioPreview(preview.audio, card);
       } catch {
-        if (revision !== previewRevision) return;
+        if (request.signal.aborted) return;
         $("front-preview").textContent = "暂时无法预览。";
         $("back-preview").textContent = "";
-        renderAudioPreview({}, card);
+        if (audioAtRequest === audioRevision && !previewClips.size) renderAudioPreview({}, card);
       }
     }, delay);
   }
@@ -686,7 +881,6 @@
     }
     $("front-preview").replaceChildren();
     $("back-preview").replaceChildren();
-    updateFocusHint(card);
     schedulePreview(0);
     const rail = $("card-rail");
     const previous = rail.querySelector(".active");
@@ -699,22 +893,14 @@
       current.classList.add("active");
       current.setAttribute("aria-selected", "true");
     }
-    syncControls();
   }
 
   function renderEditor() {
-    showStatus("audio-status");
+    if (!state.generatingAudio) showStatus("audio-status");
     $("editor").hidden = !state.cards.size;
     if (!state.cards.has(state.activeId)) {
       state.activeId = state.cards.keys().next().value ?? null;
     }
-    const picker = $("active-card");
-    const entries = [...state.cards.entries()];
-    picker.replaceChildren(
-      ...entries.map(([id, card], index) =>
-        new Option(`${index + 1} / ${entries.length} · ${card.entry || "未填写词条"}`, String(id), false, id === state.activeId)
-      )
-    );
     renderCardSummary();
     renderCardRail();
     loadActiveCard();
@@ -728,6 +914,7 @@
     $("active-card").value = String(id);
     rememberWorkspace({ immediate: false, positionOnly: true });
     loadActiveCard();
+    syncActiveCardControls();
   }
 
   function switchCardByOffset(offset) {
@@ -794,6 +981,8 @@
       if (previewChanged && previewFile && previewFile === markdownDropzone.getFile()) {
         markdownDropzone.replaceContent(previewReader.markdown);
       }
+      previewReader.clearDocument();
+      previewFile = null;
     },
     onChange() {
       previewChanged = true;
@@ -1008,44 +1197,128 @@
     state.busy = true;
     renderEditor();
     showStatus("export-status");
+    const batches = [];
+    for (let start = 0; start < pending.length; start += batchSize) {
+      batches.push(pending.slice(start, start + batchSize));
+    }
+    let failedBatches = 0;
+    let lastError = "";
+    const updateGenerationStatus = () => {
+      const failText = failedBatches ? ` · ${failedBatches} 批失败` : "";
+      showStatus("generation-status", `DeepSeek 正在生成 · ${completed} / ${candidates.length} 张${failText}`);
+    };
     try {
-      for (let start = 0; start < pending.length; start += batchSize) {
-        const batch = pending.slice(start, start + batchSize);
-        showStatus("generation-status", `DeepSeek 正在生成 · ${completed} / ${candidates.length} 张`);
-        const inputs = batch.map((item) => generationInput(item, state.cards.get(item.id)));
-        const response = await postJson("/api/generate", { candidates: inputs });
-        const cards = await response.json();
-        batch.forEach((candidate, index) => {
-          const draft = state.cards.get(candidate.id);
-          if (!draft) return;
-          applyGeneration(draft, inputs[index], cards[index], false);
-          state.generated.add(candidate.id);
-          completed++;
+      if (batches.length) {
+        updateGenerationStatus();
+        await runConcurrent(batches, GENERATE_CONCURRENCY, async (batch) => {
+          const inputs = batch.map((item) => generationInput(item, state.cards.get(item.id)));
+          try {
+            const response = await postJson("/api/generate", { candidates: inputs });
+            const cards = await response.json();
+            batch.forEach((candidate, index) => {
+              const draft = state.cards.get(candidate.id);
+              if (!draft) return;
+              applyGeneration(draft, inputs[index], cards[index], false);
+              state.generated.add(candidate.id);
+              updateCardLabel(candidate.id, draft);
+              const badge = $("candidate-badge-" + candidate.id);
+              if (badge) {
+                badge.className = "candidate-badge ai";
+                badge.textContent = "已生成";
+              }
+              completed++;
+            });
+            rememberWorkspace();
+            renderCardSummary();
+            if (batch.some((candidate) => candidate.id === state.activeId)) loadActiveCard();
+            updateGenerationStatus();
+          } catch (error) {
+            failedBatches += 1;
+            lastError = error.message || "生成失败";
+            updateGenerationStatus();
+          }
         });
-        rememberWorkspace();
-        renderEditor();
       }
-      showStatus("generation-status", `所选词条已完成 ${completed} 张卡片。`);
-      showToast(`所选词条已完成 ${completed} 张卡片`, "success");
-      $("editor").scrollIntoView({ behavior: "smooth", block: "start" });
-    } catch (error) {
-      showStatus("generation-status", `${error.message} 已完成 ${completed} 张，可继续编辑或重试。`, true);
+      if (failedBatches) {
+        showStatus(
+          "generation-status",
+          `${lastError} 已完成 ${completed} / ${candidates.length} 张（${failedBatches} 批失败），可继续编辑或重试补齐。`,
+          true
+        );
+      } else {
+        showStatus("generation-status", `所选词条已完成 ${completed} 张卡片。`);
+        showToast(`所选词条已完成 ${completed} 张卡片`, "success");
+        $("editor").scrollIntoView({ behavior: "smooth", block: "start" });
+      }
     } finally {
       state.busy = false;
       syncControls();
     }
   });
 
-  $("add-card-button").addEventListener("click", () => {
+  function addManualCard(card) {
     const random = crypto.getRandomValues(new Uint32Array(2));
     const id = -(random[0] * 0x100000 + (random[1] >>> 12) + 1);
-    state.cards.set(id, createDraft({ term: "", example: "" }));
+    state.cards.set(id, card);
     state.activeId = id;
+  }
+
+  function showAddedCard() {
     rememberWorkspace();
     renderEditor();
     $("editor").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  $("add-card-button").addEventListener("click", () => {
+    addManualCard(createDraft({ term: "", example: "" }));
+    showAddedCard();
     $("card-form").elements.namedItem("entry").focus();
     showToast("已新增空白卡片");
+  });
+
+  grammarButton?.addEventListener("click", async () => {
+    const input = grammarInput();
+    if (!input || state.busy || !deepseekReady) return;
+    const existing = [...state.cards].find(([, card]) => card.example === input.example && card.focus === input.term);
+    if (existing) {
+      selectCard(existing[0]);
+      $("editor").scrollIntoView({ behavior: "smooth", block: "start" });
+      showToast("已定位到这张语法卡");
+      return;
+    }
+    state.busy = true;
+    syncControls();
+    showStatus("generation-status", "DeepSeek 正在分析同句标记…");
+    try {
+      const response = await postJson("/api/generate", { candidates: [{ ...input, preserve_example: true }] });
+      const [card] = await response.json();
+      const current = grammarInput();
+      if (current?.id !== input.id || current.term !== input.term || current.example !== input.example) {
+        showStatus("generation-status", "所选标记已变更，请重新选择。", true);
+        return;
+      }
+      const hasDrafts = [...state.selected].some((id) => state.cards.has(id));
+      if (hasDrafts) {
+        addManualCard(card);
+        showStatus("generation-status", "已另建一张语法卡，保留原有草稿。");
+      } else {
+        state.candidates = state.candidates.flatMap((item) => {
+          if (item.id === input.id) return [input];
+          return state.selected.has(item.id) ? [] : [item];
+        });
+        state.cards.set(input.id, card);
+        state.generated.add(input.id);
+        state.activeId = input.id;
+        showStatus("generation-status", "已合并标记并生成一张语法卡。");
+      }
+      state.selected.clear();
+      showAddedCard();
+    } catch (error) {
+      showStatus("generation-status", error.message, true);
+    } finally {
+      state.busy = false;
+      syncControls();
+    }
   });
 
   $("regen-card").addEventListener("click", async () => {
@@ -1106,6 +1379,12 @@
     }
   });
 
+  pitchButton?.addEventListener("click", () => {
+    const field = $("card-pitch");
+    field.value = pitchButton.value;
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+
   $("card-form").addEventListener("submit", (event) => event.preventDefault());
   $("card-form").addEventListener("input", (event) => {
     const field = event.target.name;
@@ -1113,22 +1392,15 @@
     const card = state.cards.get(state.activeId);
     if (!card) return;
     card[field] = event.target.value;
-    if (["entry", "example", "entry_reading", "example_reading", "pitch"].includes(field)) showStatus("audio-status");
+    if (!state.generatingAudio && ["entry", "example", "entry_reading", "example_reading", "pitch"].includes(field)) {
+      showStatus("audio-status");
+    }
     rememberWorkspace({ immediate: false });
-    const picker = $("active-card");
-    const pill = $("card-rail").children[picker.selectedIndex];
-    if (field === "entry") {
-      const index = picker.selectedIndex + 1;
-      const label = card.entry || "未填写词条";
-      picker.selectedOptions[0].textContent = `${index} / ${state.cards.size} · ${label}`;
-      pill.lastElementChild.textContent = `${index}. ${label}`;
-    }
+    const { pill } = cardRows.get(state.activeId);
     showStatus("export-status");
-    const complete = isCardComplete(card);
-    if (pill.classList.contains("complete") !== complete) {
-      pill.classList.toggle("complete", complete);
-      renderCardSummary();
-    }
+    const completionChanged = pill.classList.contains("complete") !== isCardComplete(card);
+    if (field === "entry" || completionChanged) updateCardLabel(state.activeId, card);
+    if (completionChanged) renderCardSummary();
     schedulePreview();
   });
 
@@ -1146,34 +1418,190 @@
     showToast("已移除当前卡片");
   });
 
-  async function generatePronunciations(cards, regenerate = null) {
-    const pending = cards.filter(hasAudioText);
-    if (state.busy || !pending.length || !deepseekReady) return;
-    state.busy = true;
+  async function generatePronunciations(entries, regenerate = null) {
+    const opts = audioOptions();
+    const items = entries
+      .filter(([, card]) => hasAudioText(card))
+      .map(([id, card]) => ({
+        id,
+        payload: audioCardPayload(card),
+        label: card.entry?.trim() || "未填写词条",
+      }));
+    if (state.busy || state.generatingAudio || !items.length) return;
     state.generatingAudio = true;
     state.cancelAudio = false;
     syncControls();
     showStatus("export-status");
-    let completed = 0;
-    let clips = 0;
-    const part = regenerate === "entry" ? "词条" : "例句";
-    try {
-      for (const card of pending) {
-        if (state.cancelAudio) break;
-        showStatus("audio-status", regenerate ? `正在重新生成${part}发音…` : `正在生成或查找发音 · ${completed} / ${pending.length} 张`);
-        const response = await postJson("/api/audio/generate", { card, ...audioOptions(), regenerate });
-        const audio = await response.json();
-        clips += Object.values(audio).filter(Boolean).length;
-        completed += 1;
-        if (card === state.cards.get(state.activeId)) renderAudioPreview(audio, card);
+
+    const partLabel = (kind) => (kind === "entry" ? "词条" : "例句");
+    const sameOpts = () => {
+      const currentOpts = audioOptions();
+      return currentOpts.voice_id === opts.voice_id && currentOpts.include_example === opts.include_example;
+    };
+    const refreshActiveAudio = (cardIds, payload, audio) => {
+      if (!sameOpts() || !cardIds.includes(state.activeId)) return;
+      const currentCard = state.cards.get(state.activeId);
+      if (cardIds[0] === state.activeId && sameAudioCard(currentCard, payload)) {
+        audioRevision++;
+        const merged = activeAudioState.id === state.activeId
+          ? {
+              entry: audio.entry || activeAudioState.entry,
+              example: audio.example || activeAudioState.example,
+            }
+          : audio;
+        renderAudioPreview(merged, currentCard);
+      } else {
+        schedulePreview(0);
       }
-      const summary = regenerate ? `已重新生成${part}发音。` : `已就绪 ${completed} 张卡片的 ${clips} 段发音。`;
-      showStatus("audio-status", state.cancelAudio ? `已停止生成。${summary}` : summary);
-      if (!state.cancelAudio) showToast(summary, "success");
+    };
+
+    try {
+      if (regenerate) {
+        const item = items[0];
+        showStatus("audio-status", `正在重新生成${partLabel(regenerate)}发音…`);
+        const response = await postJson("/api/audio/generate", { card: item.payload, ...opts, regenerate });
+        const audio = await response.json();
+        if (sameOpts() && state.activeId === item.id && sameAudioCard(state.cards.get(state.activeId), item.payload)) {
+          audioRevision++;
+          renderAudioPreview(audio, state.cards.get(state.activeId));
+        }
+        const summary = `已重新生成${partLabel(regenerate)}发音。`;
+        showStatus("audio-status", summary);
+        showToast(summary, "success");
+        return;
+      }
+
+      showStatus("audio-status", `正在检查 ${items.length} 张卡片的已有发音…`);
+      const statusItems = [];
+      for (let start = 0; start < items.length; start += 500) {
+        if (state.cancelAudio) break;
+        const chunk = items.slice(start, start + 500).map((item) => item.payload);
+        const response = await postJson("/api/audio/status", { cards: chunk, ...opts });
+        const data = await response.json();
+        statusItems.push(...(data.items || []));
+      }
+      if (state.cancelAudio) {
+        showStatus("audio-status", "已停止生成发音。");
+        return;
+      }
+
+      let skippedClips = 0;
+      const tasksByKey = new Map();
+      const tasks = [];
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const info = statusItems[i] || { audio: {}, missing: [], keys: {} };
+        const missing = new Set(info.missing || []);
+        for (const kind of opts.include_example && deepseekReady ? ["entry", "example"] : ["entry"]) {
+          if (missing.has(kind)) {
+            const key = info.keys?.[kind] || `${item.id}:${kind}`;
+            const existingTask = tasksByKey.get(key);
+            if (existingTask) {
+              existingTask.cardIds.push(item.id);
+            } else {
+              const task = {
+                key,
+                cardIds: [item.id],
+                payload: item.payload,
+                kind,
+                label: item.label,
+              };
+              tasksByKey.set(key, task);
+              tasks.push(task);
+            }
+          } else if (info.audio?.[kind]) {
+            skippedClips += 1;
+          }
+        }
+        if (
+          !missing.size && sameOpts() && state.activeId === item.id
+          && sameAudioCard(state.cards.get(state.activeId), item.payload)
+        ) {
+          renderAudioPreview(info.audio, state.cards.get(state.activeId));
+        }
+      }
+
+      if (!tasks.length) {
+        const summary = items.length === 1
+          ? `本卡 ${skippedClips} 段发音均已就绪，已跳过已有音频。`
+          : `全部 ${items.length} 张卡片的 ${skippedClips} 段发音均已就绪，已跳过已有音频。`;
+        showStatus("audio-status", summary);
+        showToast(summary, "success");
+        return;
+      }
+
+      let succeeded = 0;
+      let totalTasks = tasks.length;
+      const failed = [];
+      const updateProgress = () => {
+        if (state.cancelAudio) return;
+        const parts = [`正在生成发音 · ${succeeded} / ${totalTasks} 段`];
+        if (skippedClips) parts.push(`已跳过 ${skippedClips} 段`);
+        if (failed.length) parts.push(`失败 ${failed.length} 段`);
+        if (items.length > 1) parts.push("期间可继续编辑其他卡片");
+        showStatus("audio-status", parts.join(" · "));
+      };
+
+      updateProgress();
+      await runConcurrent(
+        tasks,
+        AUDIO_CONCURRENCY,
+        async (task) => {
+          if (state.cancelAudio) return;
+          if (!task.cardIds.some((id) => state.cards.has(id))) {
+            totalTasks -= 1;
+            updateProgress();
+            return;
+          }
+          try {
+            const response = await postJson("/api/audio/generate", {
+              card: task.payload,
+              ...opts,
+              part: task.kind,
+            });
+            const audio = await response.json();
+            succeeded += 1;
+            refreshActiveAudio(task.cardIds, task.payload, audio);
+          } catch (error) {
+            failed.push({
+              label: task.label,
+              kind: partLabel(task.kind),
+              message: error.message || "生成失败",
+            });
+          } finally {
+            updateProgress();
+          }
+        },
+        () => state.cancelAudio
+      );
+
+      const skippedText = skippedClips ? `，已跳过 ${skippedClips} 段已有发音` : "";
+      if (state.cancelAudio) {
+        const failText = failed.length ? `，失败 ${failed.length} 段` : "";
+        showStatus("audio-status", `已停止生成。本次生成 ${succeeded} 段${skippedText}${failText}。`, failed.length > 0);
+      } else if (failed.length) {
+        const detail = failed
+          .slice(0, 2)
+          .map((item) => `${item.label}（${item.kind}）：${item.message}`)
+          .join("；");
+        const more = failed.length > 2 ? ` 等 ${failed.length} 段` : "";
+        showStatus(
+          "audio-status",
+          `已生成 ${succeeded} 段${skippedText}，${failed.length} 段失败（${detail}${more}）。已生成的发音可直接复用，重试将自动跳过。`,
+          true
+        );
+      } else {
+        const summary = `已生成 ${succeeded} 段发音${skippedText}。`;
+        showStatus("audio-status", summary);
+        showToast(summary, "success");
+      }
     } catch (error) {
-      showStatus("audio-status", regenerate ? `${error.message} 已保留原发音。` : `${error.message} 已处理 ${completed} / ${pending.length} 张，已生成的发音可复用。`, true);
+      showStatus(
+        "audio-status",
+        regenerate ? `${error.message} 已保留原发音。` : error.message,
+        true
+      );
     } finally {
-      state.busy = false;
       state.generatingAudio = false;
       state.cancelAudio = false;
       syncControls();
@@ -1188,6 +1616,11 @@
     showStatus("export-status");
     schedulePreview(0);
   });
+  for (const kind of ["entry", "example"]) {
+    $(`${kind}-audio-retry`).addEventListener("click", () => {
+      if (activeAudioState[kind]) loadPreviewClip(kind, activeAudioState[kind]);
+    });
+  }
   exampleAudio.addEventListener("change", () => {
     try {
       localStorage.setItem(exampleAudioKey, String(exampleAudio.checked));
@@ -1197,15 +1630,21 @@
     syncControls();
     schedulePreview(0);
   });
-  $("audio-current").addEventListener("click", () => generatePronunciations([state.cards.get(state.activeId)]));
+  $("audio-current").addEventListener("click", () => {
+    if (state.cards.has(state.activeId)) generatePronunciations([[state.activeId, state.cards.get(state.activeId)]]);
+  });
   for (const kind of ["entry", "example"]) {
-    $(`${kind}-rerecord`).addEventListener("click", () => generatePronunciations([state.cards.get(state.activeId)], kind));
+    $(`${kind}-rerecord`).addEventListener("click", () => {
+      if (state.cards.has(state.activeId)) {
+        generatePronunciations([[state.activeId, state.cards.get(state.activeId)]], kind);
+      }
+    });
   }
-  $("audio-batch").addEventListener("click", () => generatePronunciations([...state.cards.values()]));
+  $("audio-batch").addEventListener("click", () => generatePronunciations([...state.cards.entries()]));
   $("audio-cancel").addEventListener("click", () => {
     state.cancelAudio = true;
     $("audio-cancel").disabled = true;
-    showStatus("audio-status", "当前发音请求结束后停止批量生成…");
+    showStatus("audio-status", "正在等待当前发音请求完成后停止…");
   });
   $("entry-audio").addEventListener("play", () => $("example-audio").pause());
   $("example-audio").addEventListener("play", () => $("entry-audio").pause());
@@ -1274,13 +1713,9 @@
   $("export-transfer").addEventListener("click", () => exportWorkspace("zip"));
 
   $("clear-exported")?.addEventListener("click", () => {
-    const ids = state.lastExportedIds.filter(
-      (id) => state.cards.has(id) || state.candidates.some((item) => item.id === id)
-    );
-    if (!ids.length) {
-      syncExportCleanupVisibility();
-      return;
-    }
+    syncExportCleanupVisibility();
+    const ids = state.lastExportedIds;
+    if (!ids.length) return;
     if (!window.confirm(`从待制卡清单和卡片编辑区移除本次已导出的 ${ids.length} 项内容？未导出的词条会继续保留。`)) {
       return;
     }
@@ -1304,6 +1739,15 @@
   $("workspace-retry-save").addEventListener("click", () => flushWorkspaceSave());
 
   window.addEventListener("pagehide", preserveUnsentWorkspace);
+  window.addEventListener("pagehide", () => {
+    clearTimeout(previewTimer);
+    previewRequest?.abort();
+    releasePreviewClip("entry");
+    releasePreviewClip("example");
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) schedulePreview(0);
+  });
 
   window.addEventListener("beforeunload", (event) => {
     if (!state.workspaceSaved || !state.pasteSaved) {

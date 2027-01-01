@@ -72,6 +72,40 @@ class SubtitleLibraryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(documents["original_reading"], original)
         self.assertEqual(self.library.list_entries("en"), [])
 
+    async def test_saved_candidate_picker_reads_the_requested_revision_without_upload(self):
+        doc = self.library.append_document(
+            "ja", "**今日**は晴れです。", source="paste", identifier=None, title="天気",
+        )
+        library_url = "/api/video/library/" + doc["id"]
+        url = library_url + "/candidate-picker"
+        params = {"expected_saved_at": doc["saved_at"]}
+        picker = await self.client.post(url, params=params)
+        self.assertEqual(picker.status_code, 201, picker.text)
+        try:
+            self.assertEqual([item["term"] for item in picker.json()["candidates"]], ["今日"])
+            changed = await self.client.put(library_url, json={
+                "reading": "今日は**晴れ**です。", "update_only": True, **params,
+            })
+            self.assertEqual(changed.status_code, 200)
+            self.assertEqual((await self.client.post(url, params=params)).status_code, 409)
+        finally:
+            await self.client.delete("/api/candidate-picker/" + picker.json()["id"])
+
+    async def test_exit_save_racing_manual_save_only_accepts_known_versions(self):
+        for manual_first in (True, False):
+            doc = self.library.append_document("ja", "初稿", source="paste", identifier=None, title="試験")
+            url = "/api/video/library/" + doc["id"]
+            manual = {"reading": "手动", "expected_saved_at": doc["saved_at"], "update_only": True}
+            latest = {**manual, "reading": "退出时", "previous_submission": "手动"}
+            if manual_first:
+                self.assertEqual((await self.client.put(url, json=manual)).status_code, 200)
+                edit = {**latest, "reading": {"start": 0, "end": 1, "text": "误"}}
+                self.assertEqual((await self.client.put(url, json=edit)).status_code, 409)
+            self.assertEqual((await self.client.put(url, json=latest)).status_code, 200)
+            self.assertEqual((await self.client.put(url, json=manual)).status_code, 409)
+            self.assertEqual((await self.client.put(url, json={**latest, "reading": "旧稿"})).status_code, 409)
+            self.assertEqual(self.library.get(doc["id"])["documents"]["reading"], "退出时")
+
     async def test_saves_edited_reading_and_both_originals_from_each_source(self):
         local = await self.finished_job()
         remote = await self.finished_job(remote=True)

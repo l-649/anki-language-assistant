@@ -11,13 +11,12 @@ function setupReadingEditor(prefix, { onChange, onViewChange, onExit } = {}) {
     learningLanguage,
     isFuriganaEnabled,
     setFuriganaEnabled,
-    getCachedFurigana,
     fetchFuriganaBlocks,
     appendTextWithFurigana,
     getPlainSelectionOffsets,
   } = AppCommon;
   const element = (name) => $(prefix + "-" + name);
-  const ESCAPABLE_CHARS = new Set("\\`*_{}[]<>~#.-+=");
+  const ESCAPABLE_CHARS = /\\([\\`*_{}\[\]<>~#.\-+=])/g;
   const resultPanel = element("result");
   const enterFullscreen = AppCommon.setupReadingFullscreen(resultPanel, () => {
     tapMarking.cancel();
@@ -31,18 +30,22 @@ function setupReadingEditor(prefix, { onChange, onViewChange, onExit } = {}) {
   const furiganaBtn = resultPanel.querySelector(".furigana-toggle");
   const markButton = element("mark-bold-btn");
 
-  setupReadingCopy(readingCanvas);
-  const tapMarking = setupTapMarking(
-    resultPanel, readingCanvas, markButton, (index) => parsedBlocks[index], applyRichSelectionMark
-  );
-
   let originalMarkdown = "";
   let editedMarkdown = "";
+  let wordCount = 0;
+  let markCount = 0;
   let viewMode = "rich";
   let parsedBlocks = [];
   let normalized = "";
   let furiganaEnabled = isFuriganaEnabled();
-  let furiganaRenderSeq = 0;
+  let furiganaRequest;
+  let furiganaRenderPending = false;
+  const furiganaCache = new Map();
+  const getBlock = (index) => parsedBlocks[index];
+  setupReadingCopy(readingCanvas, getBlock);
+  const tapMarking = setupTapMarking(
+    resultPanel, readingCanvas, markButton, getBlock, applyRichSelectionMark
+  );
 
   /* ---------- Markdown parsing and reading editor ---------- */
   function findClosingMarker(raw, from, marker) {
@@ -60,77 +63,59 @@ function setupReadingEditor(prefix, { onChange, onViewChange, onExit } = {}) {
     return -1;
   }
 
-  function parseInlineSegments(raw, start = 0) {
+  function parseInlineSegments(raw, start) {
     const segments = [];
-    const charMap = [];
-    let textBuf = "";
-    let textStart = start;
-    let i = start;
+    let plainStart = 0;
 
-    function flushText(endPos) {
-      if (!textBuf) return;
-      segments.push({ kind: "text", plain: textBuf, rawStart: textStart, rawEnd: endPos });
-      textBuf = "";
+    function addSegment(rawStart, rawEnd, marker = "") {
+      if (rawStart === rawEnd) return;
+      const innerStart = rawStart + marker.length;
+      const innerEnd = rawEnd - marker.length;
+      const content = raw.slice(innerStart, innerEnd);
+      // Only escapes and bold markers change the offset between visible text and Markdown.
+      let escapes;
+      const plain = content.includes("\\") ? content.replace(ESCAPABLE_CHARS, (match, char, index) => {
+        escapes ??= [];
+        escapes.push(index - escapes.length);
+        return char;
+      }) : content;
+      segments.push({
+        kind: marker ? "bold" : "text", marker, plain, plainStart, escapes,
+        rawStart, rawEnd, innerStart, innerEnd,
+      });
+      plainStart += plain.length;
     }
 
-    while (i < raw.length) {
-      if (raw[i] === "\\" && i + 1 < raw.length && ESCAPABLE_CHARS.has(raw[i + 1])) {
-        if (!textBuf) textStart = i;
-        textBuf += raw[i + 1];
-        charMap.push({ start: i, end: i + 2 });
-        i += 2;
+    let textStart = start;
+    const markers = /\\.|\*\*|__/g;
+    const unmatched = new Set();
+    let match;
+    while ((match = markers.exec(raw))) {
+      const marker = match[0];
+      if (marker[0] === "\\" || unmatched.has(marker)) continue;
+      const i = match.index;
+      markers.lastIndex = i + 1; // Allow overlapping delimiter runs.
+      if (i + 2 >= raw.length || /\s/.test(raw[i + 2])) continue;
+      const close = findClosingMarker(raw, i + 2, marker);
+      if (close === -1) {
+        // No later opener of this type can have a closing delimiter either.
+        unmatched.add(marker);
         continue;
       }
-
-      const pair = raw.slice(i, i + 2);
-      if ((pair === "**" || pair === "__") && i + 2 < raw.length && !/\s/.test(raw[i + 2])) {
-        const closeIdx = findClosingMarker(raw, i + 2, pair);
-        if (closeIdx !== -1) {
-          flushText(i);
-          const innerStart = i + 2;
-          const innerEnd = closeIdx;
-          let plain = "";
-          for (let j = innerStart; j < innerEnd; j += 1) {
-            if (raw[j] === "\\" && j + 1 < innerEnd && ESCAPABLE_CHARS.has(raw[j + 1])) {
-              plain += raw[j + 1];
-              charMap.push({ start: j, end: j + 2 });
-              j += 1;
-            } else {
-              plain += raw[j];
-              charMap.push({ start: j, end: j + 1 });
-            }
-          }
-          segments.push({
-            kind: "bold",
-            marker: pair,
-            plain,
-            rawStart: i,
-            rawEnd: closeIdx + 2,
-            innerStart,
-            innerEnd,
-          });
-          i = closeIdx + 2;
-          textStart = i;
-          continue;
-        }
-      }
-
-      if (!textBuf) textStart = i;
-      textBuf += raw[i];
-      charMap.push({ start: i, end: i + 1 });
-      i += 1;
+      addSegment(textStart, i);
+      addSegment(i, close + 2, marker);
+      textStart = markers.lastIndex = close + 2;
     }
-
-    flushText(raw.length);
-    return { segments, charMap };
+    addSegment(textStart, raw.length);
+    return segments;
   }
 
   function parseBlock(raw, start) {
     const heading = raw.match(/^#{1,6}[ \t]+/);
     const isHeading = heading && !raw.trimEnd().includes("\n");
-    const { segments, charMap } = parseInlineSegments(raw, isHeading ? heading[0].length : 0);
+    const segments = parseInlineSegments(raw, isHeading ? heading[0].length : 0);
     const plain = segments.map((seg) => seg.plain).join("");
-    return { type: isHeading ? "heading" : "paragraph", raw, start, end: start + raw.length, segments, charMap, plain };
+    return { type: isHeading ? "heading" : "paragraph", raw, start, end: start + raw.length, segments, plain };
   }
 
   function parseReadingBlocks(markdown) {
@@ -158,25 +143,26 @@ function setupReadingEditor(prefix, { onChange, onViewChange, onExit } = {}) {
     selectionPopover.hidden = true;
   }
 
-  function updateDocStats() {
-    const text = editedMarkdown;
-    const words = countWords(text);
-    const bolds = countBoldTerms(text);
-    element("doc-stats").textContent = `${words} ${countUnit} · ${bolds} 个标词`;
-    element("reset-btn").hidden = text === originalMarkdown;
+  function updateDocStats(recount = true) {
+    if (recount) {
+      wordCount = countWords(editedMarkdown);
+      markCount = countBoldTerms(editedMarkdown);
+    }
+    element("doc-stats").textContent = `${wordCount} ${countUnit} · ${markCount} 个标词`;
+    element("reset-btn").hidden = editedMarkdown === originalMarkdown;
   }
 
-  function setMarkdownText(nextText, immediate = true, changedBlock = null) {
+  function setMarkdownText(nextText, changedBlock = null) {
     editedMarkdown = nextText;
-    if (editor.value !== nextText) editor.value = nextText;
+    if (!editor.hidden && editor.value !== nextText) editor.value = nextText;
     if (changedBlock !== null) {
       readingCanvas.children[changedBlock].replaceWith(renderParagraph(parsedBlocks[changedBlock], changedBlock));
       tapMarking.refresh();
     } else if (viewMode === "rich") {
       renderRichReading();
     }
-    updateDocStats();
-    onChange?.({ immediate });
+    updateDocStats(changedBlock === null);
+    onChange?.();
   }
 
   function updateBlockMarks(index, raw) {
@@ -188,6 +174,9 @@ function setupReadingEditor(prefix, { onChange, onViewChange, onExit } = {}) {
       setMarkdownText(updated);
       return;
     }
+    // Marks cannot change the Japanese character count, but can split English words.
+    if (learningLanguage === "en") wordCount += countWords(raw) - countWords(prior.raw);
+    markCount += countBoldTerms(raw) - countBoldTerms(prior.raw);
     normalized = updated;
     parsedBlocks[index] = next;
     const delta = next.end - prior.end;
@@ -195,17 +184,17 @@ function setupReadingEditor(prefix, { onChange, onViewChange, onExit } = {}) {
       parsedBlocks[i].start += delta;
       parsedBlocks[i].end += delta;
     }
-    setMarkdownText(updated, true, index);
+    setMarkdownText(updated, index);
   }
 
-  function unmarkSegment(blockIdx, rawStart, rawEnd, innerStart, innerEnd, labelText) {
+  function unmarkSegment(blockIdx, segment) {
     const block = parsedBlocks[blockIdx];
-    if (!block) return;
+    const { rawStart, rawEnd, innerStart, innerEnd, plain } = segment;
     const newBlockRaw =
       block.raw.slice(0, rawStart) + block.raw.slice(innerStart, innerEnd) + block.raw.slice(rawEnd);
     hidePopover();
     updateBlockMarks(blockIdx, newBlockRaw);
-    if (labelText) showToast(`已取消标词：${labelText}`);
+    showToast(`已取消标词：${plain}`);
   }
 
   function updateFuriganaToggle() {
@@ -220,25 +209,17 @@ function setupReadingEditor(prefix, { onChange, onViewChange, onExit } = {}) {
     const para = document.createElement(isHeading ? "h3" : "p");
     para.className = isHeading ? "reading-heading" : "reading-para";
     para.dataset.blockIdx = String(blockIdx);
-    const blockSpans = learningLanguage === "ja" ? getCachedFurigana(block.plain) : null;
-    let plainOffset = 0;
+    const blockSpans = furiganaCache.get(block.plain);
 
-    for (const seg of block.segments) {
+    for (const [index, seg] of block.segments.entries()) {
       if (seg.kind === "text") {
-        appendTextWithFurigana(para, seg.plain, plainOffset, blockSpans);
-        plainOffset += seg.plain.length;
+        appendTextWithFurigana(para, seg.plain, seg.plainStart, blockSpans);
       } else {
         const mark = document.createElement("mark");
         mark.className = "marked-term";
         mark.title = "点击取消标词";
-        mark.dataset.plainText = seg.plain;
-        appendTextWithFurigana(mark, seg.plain, plainOffset, blockSpans);
-        plainOffset += seg.plain.length;
-        mark.dataset.blockIdx = String(blockIdx);
-        mark.dataset.rawStart = String(seg.rawStart);
-        mark.dataset.rawEnd = String(seg.rawEnd);
-        mark.dataset.innerStart = String(seg.innerStart);
-        mark.dataset.innerEnd = String(seg.innerEnd);
+        mark.dataset.segment = String(index);
+        appendTextWithFurigana(mark, seg.plain, seg.plainStart, blockSpans);
         para.append(mark);
       }
     }
@@ -252,8 +233,20 @@ function setupReadingEditor(prefix, { onChange, onViewChange, onExit } = {}) {
     tapMarking.refresh();
   }
 
+  function renderPendingFurigana() {
+    if (!furiganaRenderPending || readingStage.hidden) return;
+    // Replacing text nodes moves the browser's native selection handles.
+    const selection = window.getSelection();
+    if (selection?.rangeCount && !selection.isCollapsed &&
+        selection.getRangeAt(0).intersectsNode(readingCanvas)) return;
+
+    furiganaRenderPending = false;
+    preserveReadingPosition(readingCanvas, renderParagraphs);
+  }
+
   function renderRichReading() {
-    const seq = ++furiganaRenderSeq;
+    furiganaRequest?.abort();
+    furiganaRenderPending = false;
     ({ normalized, blocks: parsedBlocks } = parseReadingBlocks(editedMarkdown));
     const useFurigana = learningLanguage === "ja";
     readingCanvas.classList.toggle("has-furigana", useFurigana);
@@ -261,10 +254,13 @@ function setupReadingEditor(prefix, { onChange, onViewChange, onExit } = {}) {
     updateFuriganaToggle();
     renderParagraphs();
     if (useFurigana) {
-      fetchFuriganaBlocks(parsedBlocks.map((block) => block.plain))
+      furiganaRequest = new AbortController();
+      const { signal } = furiganaRequest;
+      fetchFuriganaBlocks(parsedBlocks.map((block) => block.plain), furiganaCache, signal)
         .then((updated) => {
-          if (updated && seq === furiganaRenderSeq && !readingStage.hidden) {
-            preserveReadingPosition(readingCanvas, renderParagraphs);
+          if (updated && !signal.aborted && !readingStage.hidden) {
+            furiganaRenderPending = true;
+            renderPendingFurigana();
           }
         })
         .catch(() => {});
@@ -287,7 +283,8 @@ function setupReadingEditor(prefix, { onChange, onViewChange, onExit } = {}) {
     const block = parsedBlocks[blockIdx];
     if (!block) return null;
 
-    const { fullPlain, plainStart, plainEnd } = getPlainSelectionOffsets(startPara, range);
+    const { plainStart, plainEnd } = getPlainSelectionOffsets(startPara, range);
+    const fullPlain = block.plain;
     const selectedRaw = fullPlain.slice(plainStart, plainEnd);
     if (!selectedRaw.trim()) return null;
 
@@ -303,7 +300,6 @@ function setupReadingEditor(prefix, { onChange, onViewChange, onExit } = {}) {
     if (startIdx < endIdx && wordChar.test(fullPlain[endIdx - 1])) {
       while (endIdx < fullPlain.length && wordChar.test(fullPlain[endIdx])) endIdx += 1;
     }
-    if (startIdx >= endIdx || endIdx > block.charMap.length) return null;
 
     const mark = AppCommon.getReadingMark(blockIdx, block, startIdx, endIdx);
     return mark && { ...mark, range };
@@ -322,12 +318,8 @@ function setupReadingEditor(prefix, { onChange, onViewChange, onExit } = {}) {
       const block = parsedBlocks[Number(para.dataset.blockIdx)];
       const { plainStart, plainEnd } = getPlainSelectionOffsets(para, range);
       if (plainEnd <= plainStart) continue;
-      const start = block.charMap[plainStart].start;
-      const end = block.charMap[plainEnd - 1].end;
-      const bold = block.segments.filter((seg) => seg.kind === "bold");
-      const opening = bold.find((seg) => start >= seg.innerStart && start < seg.innerEnd);
-      const closing = bold.find((seg) => end > seg.innerStart && end <= seg.innerEnd);
-      passages.push((opening?.marker || "") + block.raw.slice(start, end) + (closing?.marker || ""));
+      const { start, end, opening, closing } = AppCommon.getReadingRange(block, plainStart, plainEnd);
+      passages.push(opening.marker + block.raw.slice(start, end) + closing.marker);
     }
     return passages.join("\n\n").trim();
   }
@@ -368,7 +360,7 @@ function setupReadingEditor(prefix, { onChange, onViewChange, onExit } = {}) {
     const { blockIdx, block, cutStart, cutEnd, insideBold } = info;
     if (insideBold) {
       window.getSelection()?.removeAllRanges();
-      unmarkSegment(blockIdx, insideBold.rawStart, insideBold.rawEnd, insideBold.innerStart, insideBold.innerEnd, insideBold.plain);
+      unmarkSegment(blockIdx, insideBold);
       return;
     }
 
@@ -402,6 +394,7 @@ function setupReadingEditor(prefix, { onChange, onViewChange, onExit } = {}) {
     element("reading-tools").hidden = !visible;
     readingStage.hidden = !visible || !isRich;
     editor.hidden = !visible || isRich;
+    if (readingStage.hidden) furiganaRequest?.abort();
     if (!visible) return;
     if (isRich) {
       renderRichReading();
@@ -429,20 +422,15 @@ function setupReadingEditor(prefix, { onChange, onViewChange, onExit } = {}) {
   readingCanvas.addEventListener("mouseup", () => setTimeout(updateSelectionPopover, 10));
   readingCanvas.addEventListener("keyup", () => setTimeout(updateSelectionPopover, 10));
   readingCanvas.addEventListener("scroll", hidePopover);
+  document.addEventListener("selectionchange", renderPendingFurigana);
 
   readingCanvas.addEventListener("click", (event) => {
     const mark = event.target.closest(".marked-term");
     if (!mark) return;
     const selection = window.getSelection();
     if (selection && !selection.isCollapsed && selection.toString().trim()) return;
-    unmarkSegment(
-      Number(mark.dataset.blockIdx),
-      Number(mark.dataset.rawStart),
-      Number(mark.dataset.rawEnd),
-      Number(mark.dataset.innerStart),
-      Number(mark.dataset.innerEnd),
-      mark.dataset.plainText || mark.textContent
-    );
+    const blockIdx = Number(mark.parentElement.dataset.blockIdx);
+    unmarkSegment(blockIdx, parsedBlocks[blockIdx].segments[mark.dataset.segment]);
   });
 
   popoverMarkBtn.addEventListener("mousedown", (event) => {
@@ -478,7 +466,7 @@ function setupReadingEditor(prefix, { onChange, onViewChange, onExit } = {}) {
   });
 
   editor.addEventListener("input", () => {
-    setMarkdownText(editor.value, false);
+    setMarkdownText(editor.value);
   });
 
   editor.addEventListener("keydown", (event) => {
@@ -496,6 +484,14 @@ function setupReadingEditor(prefix, { onChange, onViewChange, onExit } = {}) {
   return {
     enterFullscreen,
     selectedMarkdown,
+    clearDocument() {
+      furiganaRequest?.abort();
+      furiganaRenderPending = false;
+      furiganaCache.clear();
+      readingCanvas.replaceChildren();
+      parsedBlocks = [];
+      originalMarkdown = editedMarkdown = normalized = editor.value = "";
+    },
     setVisible(visible) { setViewMode(viewMode, visible); },
     loadDocument(markdown, { edited = markdown, view = viewMode, visible = true } = {}) {
       originalMarkdown = markdown;

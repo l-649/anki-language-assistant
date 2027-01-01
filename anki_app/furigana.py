@@ -153,13 +153,20 @@ def _proposals(text: str, annotated: str) -> dict[tuple[int, int], str]:
 
 
 @lru_cache(maxsize=1024)
+def word_features(surface: str) -> tuple:
+    """Return UniDic analyses that cover the exact word as a single token."""
+    try:
+        return tuple(
+            analysis[0].feature for analysis in _get_tagger().nbestToNodeList(surface, 12)
+            if len(analysis) == 1 and analysis[0].surface == surface and analysis[0].feature.kana
+        )
+    except (ImportError, RuntimeError):
+        return ()
+
+
 def _alternatives(surface: str) -> frozenset[str]:
     """Consult alternative dictionary analyses only for disputed words, never whole paragraphs."""
-    readings = set()
-    for analysis in _get_tagger().nbestToNodeList(surface, 12):
-        if len(analysis) == 1 and analysis[0].feature.kana:
-            readings.add(katakana_to_hiragana(analysis[0].feature.kana))
-    return frozenset(readings)
+    return frozenset(katakana_to_hiragana(feature.kana) for feature in word_features(surface))
 
 
 # UniDic indexes whole words. Some readings occur only in compounds or before
@@ -175,10 +182,7 @@ _P_SOUND = str.maketrans("はひふへほ", "ぱぴぷぺぽ")
 
 @lru_cache(maxsize=2048)
 def _character_readings(char: str) -> frozenset[str]:
-    try:
-        return _alternatives(char).union(_BOUND_READINGS.get(char, ()))
-    except (ImportError, RuntimeError):
-        return frozenset()
+    return _alternatives(char).union(_BOUND_READINGS.get(char, ()))
 
 
 def _matching_ends(base: str, kana: str, index: int, start: int) -> set[int]:

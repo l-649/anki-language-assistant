@@ -349,6 +349,97 @@ class AnkiWorkspaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recovered.status_code, 200, recovered.text)
         self.assertEqual(recovered.json()["added"], 1)
 
+    async def test_patch_workspace_updates_only_changed_cards_and_enforces_conflicts(self):
+        # Empty workspace accepts an initial patch directly.
+        first = await self.client.patch(
+            "/api/workspace",
+            json={
+                "language": "ja",
+                "expected_updated_at": None,
+                "upsert_candidates": [
+                    {**self._candidate(1, "気付く", "誰もが気付かぬうちに", language="ja"), "source": "a.md"},
+                    {**self._candidate(2, "覚える", "言葉を覚える。", language="ja"), "source": "a.md"},
+                ],
+                "upsert_cards": [
+                    [1, {"language": "ja", "entry": "気付く", "example": "誰もが気付かぬうちに", "meaning": "注意到"}],
+                    [2, {"language": "ja", "entry": "覚える", "example": "言葉を覚える。", "meaning": "记住"}],
+                ],
+                "add_selected": [1, 2],
+                "add_generated": [1],
+                "activeId": 1,
+                "voiceId": "stella",
+            },
+        )
+        self.assertEqual(first.status_code, 200, first.text)
+        version1 = first.json()["workspace"]["updated_at"]
+
+        # Position-only update still participates in patch conflict checking.
+        moved = await self.client.put(
+            "/api/workspace/position",
+            json={"language": "ja", "activeId": 2, "expected_updated_at": version1},
+        )
+        self.assertEqual(moved.status_code, 200)
+        version2 = moved.json()["updated_at"]
+
+        # Stale patch using pre-position version returns 409 with current workspace.
+        stale = await self.client.patch(
+            "/api/workspace?compact=true",
+            json={
+                "language": "ja",
+                "expected_updated_at": version1,
+                "upsert_cards": [[2, {"language": "ja", "entry": "覚える", "meaning": "记住；学会"}]],
+            },
+        )
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.json()["workspace"]["activeId"], 2)
+
+        # Patching only card 2 preserves card 1, candidates, order, and activeId (omitted).
+        edited = await self.client.patch(
+            "/api/workspace?compact=true",
+            json={
+                "language": "ja",
+                "expected_updated_at": version2,
+                "upsert_cards": [
+                    [2, {"language": "ja", "entry": "覚える", "example": "言葉を覚える。", "meaning": "记住；学会"}],
+                ],
+                "add_generated": [2],
+                "remove_selected": [1],
+                "voiceId": "tide",
+            },
+        )
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(set(edited.json()), {"updated_at", "counts"})
+        self.assertEqual(edited.json()["counts"], {"en": 0, "ja": 2})
+        version3 = edited.json()["updated_at"]
+
+        state = (await self.client.get("/api/workspace?language=ja")).json()
+        self.assertEqual([cid for cid, _ in state["cards"]], [1, 2])
+        self.assertEqual(state["cards"][0][1]["meaning"], "注意到")
+        self.assertEqual(state["cards"][1][1]["meaning"], "记住；学会")
+        self.assertEqual(state["selected"], [2])
+        self.assertEqual(state["generated"], [1, 2])
+        self.assertEqual(state["activeId"], 2)
+        self.assertEqual(state["voiceId"], "tide")
+
+        # Deleting cards and explicitly setting activeId to null works cleanly.
+        deleted = await self.client.patch(
+            "/api/workspace",
+            json={
+                "language": "ja",
+                "expected_updated_at": version3,
+                "delete_cards": [1, 2],
+                "delete_candidates": [1],
+                "remove_generated": [1, 2],
+                "activeId": None,
+            },
+        )
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        ws = deleted.json()["workspace"]
+        self.assertEqual(ws["cards"], [])
+        self.assertEqual([item["id"] for item in ws["candidates"]], [2])
+        self.assertEqual(ws["generated"], [])
+        self.assertIsNone(ws["activeId"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Literal, get_args
 from uuid import uuid4
 
+from .languages import Language
+
 
 DocumentSource = Literal["translation", "image", "paste"]
 
@@ -86,6 +88,16 @@ class SubtitleLibrary:
             entry["documents"] = {name: entry.pop(name) for name in ("reading", "original_reading", "subtitles")}
             return entry
 
+    def reading_snapshot(self, identifier: str) -> tuple[str, Language, str, str]:
+        """Read the current reading without loading the original or subtitle tracks."""
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT reading, language, title, saved_at FROM subtitles WHERE id = ?", (identifier,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(identifier)
+            return row["reading"], row["language"], row["title"], row["saved_at"]
+
     def append_document(
         self, language: str, markdown: str, *, source: DocumentSource, identifier: str | None, title: str,
     ) -> dict:
@@ -111,7 +123,7 @@ class SubtitleLibrary:
 
     def save(
         self, identifier: str, reading: str | ReadingEdit, load_job: Callable[[str], dict] | None,
-        *, expected_saved_at: str | None = None,
+        *, expected_saved_at: str | None = None, previous_submission: str | None = None,
     ) -> dict:
         if isinstance(reading, ReadingEdit) and not expected_saved_at:
             raise ValueError("局部保存需要文档版本。")
@@ -121,7 +133,10 @@ class SubtitleLibrary:
                 row = connection.execute("SELECT saved_at, reading FROM subtitles WHERE id = ?", (identifier,)).fetchone()
                 if row is None:
                     raise KeyError(identifier)
-                if row["saved_at"] != expected_saved_at:
+                # A closing tab can submit a newer full snapshot while its manual
+                # save is still in flight. Never rebase a positional edit.
+                follows_submission = isinstance(reading, str) and row["reading"] == previous_submission
+                if row["saved_at"] != expected_saved_at and not follows_submission:
                     raise LibraryConflict("文档已在其他页面更新。请先复制当前修改，刷新页面后再编辑。")
                 if isinstance(reading, ReadingEdit):
                     reading = reading.apply(row["reading"])

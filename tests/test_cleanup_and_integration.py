@@ -24,22 +24,29 @@ class CleanupAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("filename*=UTF-8''", header)
 
     async def test_pages_and_static_assets_render_cleanly(self):
-        for route in ("/", "/video", "/anki", "/video/library"):
-            response = await self.client.get(route)
-            self.assertEqual(response.status_code, 200)
-            self.assertIn(APP_NAME, response.text)
-            self.assertRegex(response.text, r"/static/app\.css\?v=\d+")
-            self.assertRegex(response.text, r"/static/common\.js\?v=\d+")
+        for route, title in [
+            ("/", "视频字幕"), ("/video", "视频字幕"), ("/video?saved=example", "语料文档"),
+            ("/anki", "Anki 制卡"), ("/image", "图片识别"), ("/translate", "翻译与整理"),
+            ("/video/library", "日语语料库"),
+        ]:
+            with self.subTest(route=route):
+                response = await self.client.get(route, headers={"Cookie": "anki-language=ja"})
+                self.assertEqual(response.status_code, 200)
+                self.assertIn(APP_NAME, response.text)
+                self.assertIn(f'<h1 class="sr-only">{title}</h1>', response.text)
+                self.assertNotIn('class="brand', response.text)
+                self.assertNotIn("整理为可标词的学习材料", response.text)
+                self.assertNotIn("制作和导出记忆卡片", response.text)
+                self.assertRegex(response.text, r"/static/app\.css\?v=\d+")
+                self.assertRegex(response.text, r"/static/common\.js\?v=\d+")
 
         home = await self.client.get("/")
-        self.assertIn("<h1>视频字幕</h1>", home.text)
         self.assertIn("Anki 制卡", home.text)
         self.assertIn("/static/video.js", home.text)
         self.assertIn('data-anki-feedback="video-anki-feedback"', home.text)
         self.assertIn('href="http://localhost/anki#candidate-title">查看清单', home.text)
 
         anki = await self.client.get("/anki")
-        self.assertIn("<h1>Anki 制卡</h1>", anki.text)
         self.assertIn('id="paste-mark-bold"', anki.text)
         self.assertIn('id="export-count"', anki.text)
         self.assertIn("/static/app.js", anki.text)

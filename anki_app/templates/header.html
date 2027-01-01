@@ -1,15 +1,5 @@
 <header class="topbar">
   <div class="topbar-inner">
-    <a class="brand" href="{{ url_for('index') }}">
-      <span class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="4" y="5" width="12" height="9" rx="2" opacity="0.55"></rect>
-          <rect x="8" y="10" width="12" height="9" rx="2" fill="var(--accent)"></rect>
-        </svg>
-      </span>
-      <span class="brand-name">{{ app_name }}</span>
-    </a>
-
     <nav class="app-nav" aria-label="功能导航">
       <a href="{{ url_for('index') }}" {% if current_page == 'video' %}aria-current="page"{% endif %}>
         <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">

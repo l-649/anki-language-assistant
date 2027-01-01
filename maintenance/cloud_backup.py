@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+import time
 
 
 DATABASE_NAMES = ("anki_workspace.sqlite3", "subtitles.sqlite3")
@@ -21,6 +22,11 @@ DEFAULT_SSH_CONFIG = Path.home() / ".ssh" / "anki-cloud-config"
 DEFAULT_KEEP_DAYS = 90
 DEFAULT_MIN_KEEP = 14
 SNAPSHOT_DIR_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-[0-9a-f]{16}$")
+SSH_RETRY_DELAYS = (15, 45, 120)
+SSH_TRANSPORT_ERRORS = (
+    "connect to host", "connection reset", "connection timed out",
+    "connection closed", "broken pipe", "network is unreachable", "no route to host",
+)
 
 
 def database_hash(path: Path) -> str:
@@ -32,6 +38,47 @@ def database_hash(path: Path) -> str:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
         return digest.hexdigest()
+
+
+def snapshot_signature(hashes: list[str]) -> str:
+    return sha256("\n".join(hashes).encode("ascii")).hexdigest()[:16]
+
+
+def has_verified_snapshot(destination: Path, day: date) -> bool:
+    for folder in destination.glob(f"{day.isoformat()}-*"):
+        if _parse_local_snapshot_dir(folder) != day:
+            continue
+        try:
+            signature = snapshot_signature([database_hash(folder / name) for name in DATABASE_NAMES])
+            if folder.name == f"{day.isoformat()}-{signature}":
+                return True
+        except (OSError, sqlite3.Error, RuntimeError):
+            logging.warning("Cannot verify local snapshot: %s", folder.name)
+    return False
+
+
+def download_snapshots(archive: Path, ssh_config: Path) -> None:
+    command = ["ssh", "-F", str(ssh_config), "-T", "anki-cloud-backup"]
+    deadline = time.monotonic() + 1800
+    for delay in (*SSH_RETRY_DELAYS, None):
+        with archive.open("wb") as output:
+            result = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.PIPE,
+                timeout=max(1, deadline - time.monotonic()),
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        if result.returncode == 0:
+            return
+        error = result.stderr.decode(errors="replace").strip()
+        transient = result.returncode == 255 and any(message in error.lower() for message in SSH_TRANSPORT_ERRORS)
+        if delay is None or not transient or time.monotonic() + delay >= deadline:
+            raise RuntimeError(f"SSH backup failed: {error}")
+        logging.warning("SSH transfer failed. Retrying in %d seconds. %s", delay, error)
+        time.sleep(delay)
 
 
 def save_snapshots(archive_path: Path, destination: Path, staging: Path) -> int:
@@ -66,7 +113,7 @@ def save_snapshots(archive_path: Path, destination: Path, staging: Path) -> int:
                     shutil.copyfileobj(incoming, output)
                 hashes.append(database_hash(target))
 
-            signature = sha256("\n".join(hashes).encode("ascii")).hexdigest()[:16]
+            signature = snapshot_signature(hashes)
             published = destination / f"{day}-{signature}"
             if published.exists():
                 existing = [database_hash(published / name) for name in DATABASE_NAMES]
@@ -142,6 +189,7 @@ def main() -> None:
     parser.add_argument("--ssh-config", type=Path, default=DEFAULT_SSH_CONFIG)
     parser.add_argument("--keep-days", type=int, default=DEFAULT_KEEP_DAYS)
     parser.add_argument("--min-keep", type=int, default=DEFAULT_MIN_KEEP)
+    parser.add_argument("--skip-if-current", action="store_true", help="Skip transfer if today's snapshot is already verified.")
     args = parser.parse_args()
     destination = args.destination.resolve()
     destination.mkdir(parents=True, exist_ok=True)
@@ -154,21 +202,13 @@ def main() -> None:
         handlers=handlers,
     )
     try:
+        if args.skip_if_current and has_verified_snapshot(destination, date.today()):
+            logging.info("Today's snapshot is already verified.")
+            return
         with TemporaryDirectory(prefix=".incoming-", dir=destination) as temporary:
             staging = Path(temporary)
             archive = staging / "snapshots.tar.gz"
-            with archive.open("wb") as output:
-                result = subprocess.run(
-                    ["ssh", "-F", str(args.ssh_config), "-T", "anki-cloud-backup"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=output,
-                    stderr=subprocess.PIPE,
-                    timeout=1800,
-                    check=False,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-            if result.returncode:
-                raise RuntimeError(f"SSH backup failed: {result.stderr.decode(errors='replace').strip()}")
+            download_snapshots(archive, args.ssh_config)
             count = save_snapshots(archive, destination, staging)
             pruned = prune_local_snapshots(
                 destination,

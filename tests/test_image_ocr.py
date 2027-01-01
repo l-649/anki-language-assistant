@@ -93,7 +93,7 @@ class ImageRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_image_page_and_navigation_render_cleanly(self):
         page = await self.client.get("/image")
         self.assertEqual(page.status_code, 200)
-        self.assertIn("<h1>图片识别</h1>", page.text)
+        self.assertIn('<h1 class="sr-only">图片识别</h1>', page.text)
         self.assertIn("/static/image.js", page.text)
 
         asset = await self.client.get("/static/image.js")

@@ -4,12 +4,12 @@ import asyncio
 import csv
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -26,6 +26,7 @@ from .deepseek import (
     TRANSLATION_TEXT_LIMIT, SpeechError, Voice, api_key, generate_cards, organize_reading, translate_to_language,
 )
 from .furigana import annotate_blocks
+from .japanese_pitch import display_accent, headword_accent
 from .image_ocr import (
     IMAGE_FILE_LIMIT,
     MAX_IMAGES_PER_BATCH,
@@ -35,10 +36,13 @@ from .image_ocr import (
 )
 from .markdown_source import MAX_CANDIDATES, card_example, extract_candidates
 from .languages import Language, LANGUAGE_LABELS, MATERIAL_LABELS
+from .narration import Narration, prune_narrations
+from .narration_access import COOKIE_NAME, GRANT_SECONDS, issue_grant, permits_playback
 from .session_tracker import ClientSessionTracker
 from .subtitle_library import DocumentSource, LibraryConflict, LibraryUnavailable, ReadingEdit, SubtitleLibrary
 from .utils import content_disposition, safe_stem, sanitize_filename
 from .video_jobs import TOOLS_MISSING, JobConflict, VideoJobs
+from .voicevox import VoicevoxError, stop_engine
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -74,6 +78,7 @@ session_tracker = ClientSessionTracker()
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     yield
+    stop_engine()
     video_jobs.shutdown()
     candidate_pickers.clear()
 
@@ -188,6 +193,17 @@ class ExportRequest(AudioOptions):
 class AudioRequest(AudioOptions):
     card: Card
     regenerate: Literal["entry", "example"] | None = None
+    part: Literal["entry", "example"] | None = None
+
+
+class NarrationRequest(BaseModel):
+    expected_saved_at: str
+    voice_id: Voice
+    index: Annotated[int, Field(ge=0)]
+
+
+class AudioStatusRequest(AudioOptions):
+    cards: Annotated[list[Card], Field(min_length=1, max_length=2000)]
 
 
 class TrackRequest(BaseModel):
@@ -205,6 +221,7 @@ class SaveSubtitleRequest(BaseModel):
     reading: str | ReadingEdit
     update_only: bool = False
     expected_saved_at: str | None = None
+    previous_submission: str | None = None
 
 
 class SaveDocumentRequest(BaseModel):
@@ -228,6 +245,21 @@ class WorkspaceSaveRequest(BaseModel):
     activeId: int | None = None
     voiceId: Voice = "stella"
     expected_updated_at: Annotated[str, Field(max_length=64)] | None = None
+
+
+class WorkspacePatchRequest(BaseModel):
+    language: Language = "en"
+    expected_updated_at: Annotated[str, Field(max_length=64)] | None = None
+    upsert_candidates: list[WorkspaceCandidate] = Field(default_factory=list)
+    delete_candidates: list[int] = Field(default_factory=list)
+    upsert_cards: list[tuple[int, WorkspaceCard]] = Field(default_factory=list)
+    delete_cards: list[int] = Field(default_factory=list)
+    add_selected: list[int] = Field(default_factory=list)
+    remove_selected: list[int] = Field(default_factory=list)
+    add_generated: list[int] = Field(default_factory=list)
+    remove_generated: list[int] = Field(default_factory=list)
+    activeId: int | None = None
+    voiceId: Voice | None = None
 
 
 class WorkspacePositionRequest(BaseModel):
@@ -461,9 +493,12 @@ def save_document(payload: SaveDocumentRequest):
     if payload.identifier is None and not title:
         raise HTTPException(400, "请输入新文档名称。")
     try:
-        return subtitle_library.append_document(
+        saved = subtitle_library.append_document(
             payload.language, markdown, source=payload.source, identifier=payload.identifier, title=title,
         )
+        if payload.identifier:
+            prune_narrations(subtitle_library, payload.identifier)
+        return saved
     except KeyError as error:
         raise HTTPException(404, SUBTITLE_NOT_FOUND) from error
 
@@ -512,10 +547,15 @@ def _completed_video_job(identifier: str) -> dict:
 
 
 @app.put("/api/video/library/{identifier}")
-def save_subtitle(identifier: str, payload: SaveSubtitleRequest):
+def save_subtitle(identifier: str, payload: SaveSubtitleRequest, background_tasks: BackgroundTasks):
     load_job = None if payload.update_only else _completed_video_job
     try:
-        return subtitle_library.save(identifier, payload.reading, load_job, expected_saved_at=payload.expected_saved_at)
+        saved = subtitle_library.save(
+            identifier, payload.reading, load_job,
+            expected_saved_at=payload.expected_saved_at, previous_submission=payload.previous_submission,
+        )
+        background_tasks.add_task(prune_narrations, subtitle_library, identifier)
+        return saved
     except ValueError as error:
         raise HTTPException(400, str(error)) from error
     except LibraryConflict as error:
@@ -528,9 +568,83 @@ def save_subtitle(identifier: str, payload: SaveSubtitleRequest):
 def delete_subtitle(identifier: str):
     try:
         subtitle_library.delete(identifier)
+        prune_narrations(subtitle_library, identifier)
     except KeyError as error:
         raise HTTPException(404, SUBTITLE_NOT_FOUND) from error
     return {"id": identifier}
+
+
+@contextmanager
+def _narration(identifier: str, expected_saved_at: str | None = None):
+    try:
+        yield Narration(subtitle_library, identifier, expected_saved_at)
+    except KeyError as error:
+        raise HTTPException(404, SUBTITLE_NOT_FOUND) from error
+    except LibraryConflict as error:
+        raise HTTPException(409, str(error)) from error
+    except AudioCacheError as error:
+        raise HTTPException(error.status_code, str(error)) from error
+    except SpeechError as error:
+        raise HTTPException(502 if api_key() else 503, str(error)) from error
+    except OSError as error:
+        raise HTTPException(507, "无法读写朗读音频，请检查磁盘空间和文件权限。") from error
+
+
+@app.get("/api/video/library/{identifier}/narration")
+def narration_status(identifier: str, expected_saved_at: str, request: Request, response: Response):
+    with _narration(identifier, expected_saved_at) as narration:
+        return _narration_status(narration, request, response)
+
+
+def _narration_status(narration: Narration, request: Request, response: Response) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    status = narration.status()
+    urls = status["playback_urls"] = {}
+    for voice, take in status["voices"].items():
+        if not take["ready"]:
+            continue
+        path = request.url_for(
+            "stream_narration", identifier=narration.identifier, voice_id=voice, version=narration.version,
+        ).path
+        response.set_cookie(
+            COOKIE_NAME, issue_grant(path), path=path, max_age=GRANT_SECONDS,
+            httponly=True, samesite="strict", secure=request.url.scheme == "https",
+        )
+        urls[voice] = path
+    return status
+
+
+@app.post("/api/video/library/{identifier}/narration")
+def generate_narration(identifier: str, payload: NarrationRequest, request: Request, response: Response):
+    with _narration(identifier, payload.expected_saved_at) as narration:
+        tools = video_jobs.media_tools()
+        narration.generate(payload.voice_id, payload.index, tools.ffmpeg if tools else None)
+        return _narration_status(narration, request, response)
+
+
+@app.get("/api/video/library/{identifier}/narration/{voice_id}/{version}.mp3")
+@app.head("/api/video/library/{identifier}/narration/{voice_id}/{version}.mp3", include_in_schema=False)
+def play_narration(identifier: str, voice_id: Voice, version: str):
+    with _narration(identifier) as narration:
+        path = narration.folder / voice_id / "reading.mp3"
+        if version != narration.version or not path.is_file():
+            raise HTTPException(404, "该朗读音频尚未生成或已删除。")
+        return FileResponse(path, media_type="audio/mpeg", headers={"Cache-Control": "private, no-store"})
+
+
+@app.get("/media/narration/{identifier}/{voice_id}/{version}.mp3", include_in_schema=False)
+@app.head("/media/narration/{identifier}/{voice_id}/{version}.mp3", include_in_schema=False)
+def stream_narration(request: Request, identifier: str, voice_id: Voice, version: str):
+    if not permits_playback(request.url.path, request.cookies.get(COOKIE_NAME, "")):
+        raise HTTPException(403, "朗读播放授权已失效，请在文档中重新播放。", headers={"Cache-Control": "no-store"})
+    return play_narration(identifier, voice_id, version)
+
+
+@app.delete("/api/video/library/{identifier}/narration/{voice_id}")
+def delete_narration(identifier: str, voice_id: Voice, expected_saved_at: str, request: Request, response: Response):
+    with _narration(identifier, expected_saved_at) as narration:
+        narration.delete(voice_id)
+        return _narration_status(narration, request, response)
 
 
 @app.post("/api/video/jobs", status_code=202)
@@ -657,6 +771,17 @@ def save_workspace(payload: WorkspaceSaveRequest, compact: bool = False):
     )
 
 
+@app.patch("/api/workspace")
+def patch_workspace(payload: WorkspacePatchRequest, compact: bool = False):
+    changes = payload.model_dump(exclude_unset=True, exclude={"language", "expected_updated_at"})
+    return anki_workspace.patch(
+        payload.language,
+        changes,
+        expected_updated_at=payload.expected_updated_at,
+        compact=compact,
+    )
+
+
 @app.put("/api/workspace/position")
 def save_workspace_position(payload: WorkspacePositionRequest):
     try:
@@ -726,6 +851,18 @@ def open_candidate_picker(
     return get_candidate_page(identifier)
 
 
+@app.post("/api/video/library/{identifier}/candidate-picker", status_code=201)
+def open_saved_candidate_picker(identifier: str, expected_saved_at: str):
+    try:
+        reading, language, title, saved_at = subtitle_library.reading_snapshot(identifier)
+    except KeyError as error:
+        raise HTTPException(404, SUBTITLE_NOT_FOUND) from error
+    if saved_at != expected_saved_at:
+        raise HTTPException(409, "语料文档已更新。")
+    source_name = title if title.lower().endswith(".md") else f"{title}.md"
+    return get_candidate_page(candidate_pickers.open(reading, source_name, language))
+
+
 @app.get("/api/candidate-picker/{identifier}")
 def get_candidate_page(
     identifier: str,
@@ -765,8 +902,22 @@ def generate(payload: GenerateRequest):
 @app.post("/api/preview")
 def preview(card: Card, voice_id: Voice = "stella", include_example: bool = True):
     front, back = render_card(card)
-    audio = audio_cache.card_status(card, voice_id, include_example=include_example)
-    return {"front": front, "back": back, "audio": audio}
+    audio, legacy = audio_cache.lookup_card(card, voice_id, include_example=include_example)
+    result = {"front": front, "back": back, "audio": audio, "legacy_audio": legacy}
+    if card.language == "ja" and card.entry and " … " not in card.focus:
+        accent = headword_accent(card.entry, card.entry_reading or card.entry, card.pitch)
+        if display_accent(accent) != display_accent(card.pitch):
+            result["suggested_pitch"] = accent
+    return result
+
+
+@app.post("/api/audio/status")
+def audio_status(payload: AudioStatusRequest):
+    return {
+        "items": audio_cache.inspect_cards(
+            payload.cards, payload.voice_id, include_example=payload.include_example,
+        ),
+    }
 
 
 @app.post("/api/audio/generate")
@@ -775,15 +926,16 @@ def generate_audio(payload: AudioRequest):
     try:
         return audio_cache.generate_card(
             payload.card, payload.voice_id, tools.ffmpeg if tools else None, include_example=payload.include_example,
-            regenerate=payload.regenerate,
+            regenerate=payload.regenerate, part=payload.part,
         )
-    except AudioCacheError as error:
+    except (AudioCacheError, VoicevoxError) as error:
         raise HTTPException(error.status_code, str(error)) from error
     except SpeechError as error:
         raise HTTPException(502 if api_key() else 503, str(error)) from error
 
 
 @app.get("/api/audio/{filename}")
+@app.head("/api/audio/{filename}", include_in_schema=False)
 def get_audio(filename: str):
     path = audio_cache.media_path(filename)
     if path is None:

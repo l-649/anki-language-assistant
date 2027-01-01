@@ -18,12 +18,13 @@ from unittest.mock import Mock, patch
 import httpx
 
 from anki_app.audio_cache import AudioCache, AudioCacheError, card_audio_texts
-from anki_app.japanese_pitch import Accent, parse_accent, pitch_filter
+from anki_app.japanese_pitch import Accent, check_pitch, parse_accent
 from anki_app.speech_quality import UnusableClip, speech_window
 from anki_app.anki_csv import validate_template
 from anki_app.cards import Card
 from anki_app.deepseek import SpeechError, synthesize_speech
 from anki_app.main import app
+from anki_app.voicevox import synthesize_headword
 
 
 def sample_wav(samples=b"\0\0" * 240):
@@ -42,6 +43,39 @@ def japanese_card():
     return Card(language="ja", entry="気付く", entry_reading="気付[きづ]く", pitch="②（中高型）",
                 example="新しいことに気付いた。", example_reading="新[あたら]しいことに気付[きづ]いた。",
                 focus="気付いた", meaning="察觉到")
+
+
+class VoicevoxTests(unittest.TestCase):
+    def test_passes_explicit_accent_to_mora_data_and_synthesizes_updated_query(self):
+        client_type = httpx.Client
+        moras = [{"text": "ア", "pitch": 5.0}, {"text": "メ", "pitch": 5.1}]
+        for drop, expected in [(1, 1), (0, 2), (None, None)]:
+            with self.subTest(drop=drop):
+                paths = []
+                wav = sample_wav()
+
+                def handle(request):
+                    paths.append(request.url.path)
+                    self.assertEqual(request.url.params["speaker"], "10005")
+                    if request.url.path == "/audio_query":
+                        self.assertEqual(request.url.params["text"], "あめ")
+                        return httpx.Response(200, json={"accent_phrases": [{"moras": moras, "accent": 2}]})
+                    payload = json.loads(request.content)
+                    if request.url.path == "/mora_data":
+                        self.assertEqual(payload[0]["accent"], expected)
+                        payload[0]["moras"][0]["pitch"] = 5.5
+                        return httpx.Response(200, json=payload)
+                    self.assertFalse(payload["outputStereo"])
+                    self.assertEqual(payload["outputSamplingRate"], 24000)
+                    self.assertEqual(payload["accent_phrases"][0]["moras"][0]["pitch"], 5.0 if drop is None else 5.5)
+                    return httpx.Response(200, content=wav)
+
+                transport = httpx.MockTransport(handle)
+                with patch("anki_app.voicevox.httpx.Client", side_effect=lambda **kw: client_type(transport=transport, **kw)):
+                    accent = None if drop is None else Accent(2, drop)
+                    self.assertEqual(synthesize_headword("あめ", "stella", accent), wav)
+                steps = ["/mora_data"] if drop is not None else []
+                self.assertEqual(paths, ["/audio_query", *steps, "/synthesis"])
 
 
 class AudioCacheTests(unittest.TestCase):
@@ -82,32 +116,48 @@ class AudioCacheTests(unittest.TestCase):
                 for hz in (first, second) for i in range(4800)
             )))
 
-        flat = samples(220, 220)
-        falling = pitch_filter(flat, 24000, Accent(2, 1))
-        rising = pitch_filter(flat, 24000, Accent(2, 0))
-        self.assertIn("rubberband=pitch=1.", falling)
-        self.assertIn("rubberband=pitch=0.", rising)
-        self.assertEqual(rising, pitch_filter(flat, 24000, Accent(2, 2)))
-        self.assertEqual(pitch_filter(samples(250, 200), 24000, Accent(2, 1)), "")
-        self.assertEqual(pitch_filter(samples(0, 0), 24000, Accent(2, 1)), "")
+        check_pitch(samples(220, 220), 24000, Accent(2, 1))
+        check_pitch(samples(250, 200), 24000, Accent(2, 1))
+        check_pitch(samples(0, 0), 24000, Accent(2, 1))
         with self.assertRaisesRegex(UnusableClip, "音高"):
-            pitch_filter(samples(200, 290), 24000, Accent(2, 1))
+            check_pitch(samples(200, 290), 24000, Accent(2, 1))
+        with self.assertRaisesRegex(UnusableClip, "音高"):
+            check_pitch(samples(290, 200), 24000, Accent(2, 0))
+
+    @patch("anki_app.audio_cache._generate_voicevox")
+    def test_legacy_clip_stays_available_until_new_generation_succeeds(self, record):
+        with TemporaryDirectory() as folder:
+            cache = AudioCache(Path(folder))
+            card = japanese_card()
+            old = cache._filename("きづく", "ja", "stella", Accent(3, 2))
+            (cache.folder / old).write_bytes(b"original")
+            self.assertEqual(cache.lookup_card(card, "stella", include_example=False), ({"entry": old}, ["entry"]))
+            record.side_effect = [AudioCacheError("failed"), b"new"]
+            with self.assertRaises(AudioCacheError):
+                cache.generate_card(card, "stella", "ffmpeg", include_example=False)
+            self.assertEqual(cache.card_status(card, "stella")["entry"], old)
+            fresh = cache.generate_card(card, "stella", "ffmpeg", include_example=False)
+            self.assertNotEqual(fresh["entry"], old)
+            self.assertEqual(cache.lookup_card(card, "stella", include_example=False), (fresh, []))
+            self.assertEqual(cache.generate_card(card, "stella", None, include_example=False), fresh)
+            self.assertEqual(record.call_count, 2)
 
     @patch("anki_app.audio_cache._to_mp3", return_value=b"audio")
-    @patch("anki_app.audio_cache.synthesize_speech", return_value=b"wav")
-    def test_homophones_use_separate_entry_clips_but_share_the_same_example(self, speak, encode):
+    @patch("anki_app.audio_cache.synthesize_speech", return_value=b"example wav")
+    @patch("anki_app.audio_cache.synthesize_headword", return_value=b"word wav")
+    def test_homophones_use_separate_entry_clips_but_share_the_same_example(self, voicevox, speak, encode):
         with TemporaryDirectory() as folder:
             cache = AudioCache(Path(folder))
             card = Card(language="ja", entry="雨", entry_reading="雨[あめ]", pitch="①", example="あめです。")
             rain = cache.generate_card(card, "stella", "ffmpeg")
-            self.assertEqual(encode.call_args_list[0].args[-1], Accent(2, 1))
-            self.assertIsNone(encode.call_args_list[1].args[-1])
+            voicevox.assert_called_once_with("あめ", "stella", Accent(2, 1))
+            self.assertEqual(encode.call_args_list[0].args[0], b"word wav")
             card.entry, card.entry_reading, card.pitch = "飴", "飴[あめ]", "⓪（平板型）"
             self.assertEqual(cache.card_status(card, "stella"), {"entry": None, "example": rain["example"]})
             candy = cache.generate_card(card, "stella", "ffmpeg")
             self.assertNotEqual(candy["entry"], rain["entry"])
-            self.assertEqual(encode.call_args.args[-1], Accent(2, 0))
-            speak.assert_called_with("あめ", "stella")
+            voicevox.assert_called_with("あめ", "stella", Accent(2, 0))
+            speak.assert_called_once_with("あめです。", "stella")
             card.pitch = "0"
             self.assertEqual(cache.card_status(card, "stella"), candy)
 
@@ -149,10 +199,12 @@ class AudioCacheTests(unittest.TestCase):
         synthesize.side_effect = [silent, tone, silent, silent]
         with TemporaryDirectory() as folder:
             cache = AudioCache(Path(folder))
-            card = japanese_card()
+            card = Card(entry="hello")
             original = cache.generate_card(card, "stella", "ffmpeg", include_example=False)
             self.assertEqual(synthesize.call_count, 2)
-            self.assertIn("afftdn", " ".join(ffmpeg.call_args.args[0]))
+            command = ffmpeg.call_args.args[0]
+            self.assertEqual(command[command.index("-b:a") + 1], "128k")
+            self.assertRegex(command[command.index("-af") + 1], r"^atrim=start=[0-9.]+:end=[0-9.]+$")
             with self.assertRaisesRegex(AudioCacheError, "自动重试一次"):
                 cache.generate_card(card, "stella", "ffmpeg", regenerate="entry")
             self.assertEqual(synthesize.call_count, 4)
@@ -162,7 +214,8 @@ class AudioCacheTests(unittest.TestCase):
 
     @patch("anki_app.audio_cache._to_mp3", return_value=b"ID3-mock-audio")
     @patch("anki_app.audio_cache.synthesize_speech", return_value=b"wav")
-    def test_caches_by_spoken_text_language_and_voice(self, synthesize, convert):
+    @patch("anki_app.audio_cache.synthesize_headword", return_value=b"wav")
+    def test_caches_by_spoken_text_language_and_voice(self, voicevox, synthesize, convert):
         with TemporaryDirectory() as folder:
             cache = AudioCache(Path(folder))
             card = japanese_card()
@@ -170,7 +223,8 @@ class AudioCacheTests(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=2) as executor:
                 results = list(executor.map(lambda _: cache.generate_card(card, "stella", "ffmpeg"), range(2)))
             self.assertEqual(results[0], results[1])
-            self.assertEqual(synthesize.call_count, 2)
+            self.assertEqual(synthesize.call_count, 1)
+            self.assertEqual(voicevox.call_count, 1)
             self.assertEqual(convert.call_count, 2)
             self.assertEqual(cache.card_status(card, "tide"), {"entry": None, "example": None})
             self.assertEqual(cache.generate_card(card, "stella", None), results[0])
@@ -178,7 +232,8 @@ class AudioCacheTests(unittest.TestCase):
             card.entry_reading = "覚[おぼ]える"
             self.assertEqual(cache.card_status(card, "stella"), {"entry": None, "example": results[0]["example"]})
             cache.generate_card(card, "stella", "ffmpeg")
-            self.assertEqual(synthesize.call_count, 3)
+            self.assertEqual(synthesize.call_count, 1)
+            self.assertEqual(voicevox.call_count, 2)
             self.assertIsNone(cache.media_path("../.env"))
 
     @patch("anki_app.audio_cache._to_mp3", return_value=b"ID3-mock-audio")
@@ -219,6 +274,7 @@ class AudioRouteTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch("anki_app.main.audio_cache", self.cache))
         self.enterContext(patch("anki_app.main.video_jobs.media_tools", return_value=Mock(ffmpeg="ffmpeg")))
         self.enterContext(patch("anki_app.audio_cache.synthesize_speech", return_value=b"wav"))
+        self.voicevox = self.enterContext(patch("anki_app.audio_cache.synthesize_headword", return_value=b"wav"))
         self.enterContext(patch("anki_app.audio_cache._to_mp3", return_value=b"ID3-mock-audio"))
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost")
         self.addAsyncCleanup(self.client.aclose)
@@ -248,9 +304,10 @@ class AudioRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_entry_only_skips_synthesis_and_excludes_cached_example_from_export(self):
         card = japanese_card().model_dump()
-        with patch("anki_app.audio_cache.synthesize_speech", return_value=b"wav") as speech:
+        with patch("anki_app.main.api_key", return_value=""), patch("anki_app.audio_cache.synthesize_speech") as speech:
             response = await self.client.post("/api/audio/generate", json={"card": card, "include_example": False})
-            speech.assert_called_once_with("きづく", "stella")
+            speech.assert_not_called()
+            self.voicevox.assert_called_once_with("きづく", "stella", Accent(3, 2))
             self.assertEqual(set(response.json()), {"entry"})
         both = (await self.client.post("/api/audio/generate", json={"card": card})).json()
         self.assertTrue(both["example"])
@@ -273,6 +330,10 @@ class AudioRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["content-type"], "audio/mpeg")
         self.assertEqual(response.content, b"ID3-mock-audio")
+        metadata = await self.client.head("/api/audio/" + audio["entry"])
+        self.assertEqual(metadata.status_code, 200)
+        self.assertEqual(metadata.headers["content-length"], str(len(response.content)))
+        self.assertEqual(metadata.content, b"")
         preview = await self.client.post("/api/preview", json=card)
         self.assertEqual(preview.json()["audio"], audio)
         other_voice = await self.client.post("/api/preview?voice_id=tide", json=card)
@@ -317,6 +378,7 @@ class AudioRouteTests(unittest.IsolatedAsyncioTestCase):
                     right_column = r'<span style="[^"]*justify-content:flex-end;[^"]*">'
                     self.assertRegex(back, rf'②</span></span>{right_column}\[sound:{word_file}\]</span></span></div><hr')
                     self.assertRegex(back, rf'いた</b>。</span>{right_column}\[sound:{sentence_file}\]</span></span></div>')
+                    self.assertIn("VOICEVOX Nemo", back)
             text = "".join(fields for _, fields in notes)
             self.assertEqual(set(re.findall(r"\[sound:([^\]]+)\]", text)), set(manifest.values()))
             self.assertIn("<ruby>気<rt>き</rt></ruby><ruby>付<rt>づ</rt></ruby>く", text)
@@ -363,6 +425,62 @@ class AudioRouteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(deck[str(did)]["name"], "日本語::単語")
         invalid = await self.client.post("/api/export/apkg", json={"cards": [card], "deck_name": "  "})
         self.assertEqual(invalid.status_code, 400)
+
+    async def test_audio_status_reports_cached_missing_and_shared_clip_keys(self):
+        first = japanese_card().model_dump()
+        second = {
+            **first,
+            "entry": "覚える",
+            "entry_reading": "覚[おぼ]える",
+            "pitch": "③",
+        }
+        initial = await self.client.post("/api/audio/status", json={"cards": [first, second]})
+        self.assertEqual(initial.status_code, 200, initial.text)
+        items = initial.json()["items"]
+        self.assertEqual(items[0]["missing"], ["entry", "example"])
+        self.assertEqual(items[1]["missing"], ["entry", "example"])
+        self.assertNotEqual(items[0]["keys"]["entry"], items[1]["keys"]["entry"])
+        self.assertEqual(items[0]["keys"]["example"], items[1]["keys"]["example"])
+
+        # Generate only entry for the first card and example once (shared by both).
+        with patch("anki_app.audio_cache.synthesize_speech", return_value=b"wav") as speak:
+            entry_only = await self.client.post("/api/audio/generate", json={"card": first, "part": "entry"})
+            self.assertEqual(entry_only.status_code, 200)
+            self.assertIsNotNone(entry_only.json()["entry"])
+            self.assertIsNone(entry_only.json()["example"])
+            # Repeating part="entry" hits cache without re-synthesizing.
+            cached_repeat = await self.client.post("/api/audio/generate", json={"card": first, "part": "entry"})
+            self.assertEqual(cached_repeat.json(), entry_only.json())
+            speak.assert_not_called()
+            self.voicevox.assert_called_once_with("きづく", "stella", Accent(3, 2))
+
+            example_only = await self.client.post("/api/audio/generate", json={"card": first, "part": "example"})
+            self.assertEqual(example_only.status_code, 200)
+            self.assertIsNotNone(example_only.json()["example"])
+            speak.assert_called_once_with("あたらしいことにきづいた。", "stella")
+
+        updated = (await self.client.post("/api/audio/status", json={"cards": [first, second]})).json()["items"]
+        self.assertEqual(updated[0]["missing"], [])
+        self.assertEqual(updated[0]["audio"], example_only.json())
+        self.assertEqual(updated[1]["missing"], ["entry"])
+        self.assertEqual(updated[1]["audio"]["example"], example_only.json()["example"])
+
+        entry_only_status = (
+            await self.client.post("/api/audio/status", json={"cards": [first, second], "include_example": False})
+        ).json()["items"]
+        self.assertEqual(entry_only_status[0]["missing"], [])
+        self.assertEqual(set(entry_only_status[0]["audio"]), {"entry"})
+        self.assertEqual(entry_only_status[1]["missing"], ["entry"])
+
+        # Invalid part combinations are rejected.
+        bad_part = await self.client.post(
+            "/api/audio/generate", json={"card": first, "part": "example", "include_example": False},
+        )
+        self.assertEqual(bad_part.status_code, 400)
+        conflict = await self.client.post(
+            "/api/audio/generate", json={"card": first, "regenerate": "entry", "part": "example"},
+        )
+        self.assertEqual(conflict.status_code, 400)
 
 
 if __name__ == "__main__":

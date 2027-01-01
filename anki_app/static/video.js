@@ -10,6 +10,7 @@
     showToast,
     setupDropzone,
     sendToAnki,
+    markdownForm,
     learningLanguage,
     languageStorageKey,
     setLearningLanguage,
@@ -35,13 +36,18 @@
   const preview = $("video-preview");
   const resultPanel = $("video-result");
   const reader = setupReadingEditor("video", {
+    onExit() {
+      if (hasUnsavedLibraryChanges()) rememberLibraryDraft(result);
+    },
     onChange() {
       if (result?.savedAt) {
-        rememberLibraryDraft(result);
         if (!hasUnsavedLibraryChanges()) {
+          if (result.draftValue !== null) rememberLibraryDraft(result);
           result.draftConflict = false;
           result.saveFailed = false;
           showStatus("video-save-status");
+        } else if (savedId === undefined) {
+          rememberLibraryDraft(result);
         }
       }
       updateDocumentButtons();
@@ -51,6 +57,7 @@
   const readingSaveButton = $("video-reading-save");
   const sendButton = $("send-to-anki");
   const savedId = resultPanel.dataset.savedId;
+  const narration = setupNarration();
   const sourceLabels = JSON.parse(resultPanel.dataset.sourceLabels);
   const workspaceKey = languageStorageKey("anki-video-workspace-v1");
 
@@ -361,9 +368,10 @@
 
   function updateDocumentButtons() {
     if (!result) return;
+    narration.sync(result, hasUnsavedLibraryChanges(), version === "reading");
     const isSaved = Boolean(result.savedAt);
     sendButton.textContent = isSaved ? "制卡" : "加入待制卡";
-    const saving = result.saving;
+    const saving = Boolean(result.saving);
     const unchanged = isSaved && !hasUnsavedLibraryChanges();
     saveButton.disabled = readingSaveButton.disabled = saving || unchanged;
     readingSaveButton.textContent = saving ? "保存中" : unchanged ? "已保存" : result.saveFailed ? "重试保存" : "保存";
@@ -444,48 +452,65 @@
     const payload = { reading, update_only: Boolean(entry.savedAt), expected_saved_at: entry.savedAt };
     if (!entry.savedAt || entry.reading.length < 256) return JSON.stringify(payload);
 
-    // Python indexes by code point. Only expand strings when a surrogate pair is present.
-    const codePoints = (text) => /[\uD800-\uDBFF]/.test(text) ? Array.from(text) : text;
-    const before = codePoints(entry.reading);
-    const after = codePoints(reading);
-    const limit = Math.min(before.length, after.length);
+    // Compare in UTF-16 without allocating a character array for either document.
+    const before = entry.reading;
+    const limit = Math.min(before.length, reading.length);
     let start = 0;
-    while (start < limit && before[start] === after[start]) start++;
+    while (start < limit && before[start] === reading[start]) start++;
+    if (start && /[\uD800-\uDBFF]/.test(before[start - 1])) start--;
     let suffix = 0;
-    while (suffix < limit - start && before[before.length - 1 - suffix] === after[after.length - 1 - suffix]) {
+    while (suffix < limit - start && before[before.length - 1 - suffix] === reading[reading.length - 1 - suffix]) {
       suffix++;
     }
+    if (suffix && /[\uDC00-\uDFFF]/.test(before[before.length - suffix])) suffix--;
     if (start + suffix > 64) {
-      const middle = after.slice(start, after.length - suffix);
-      payload.reading = { start, end: before.length - suffix, text: Array.isArray(middle) ? middle.join("") : middle };
+      // Python offsets count each surrogate pair once. Only the original offsets need conversion.
+      const end = before.length - suffix;
+      const pairs = /[\uD800-\uDBFF][\uDC00-\uDFFF]/g;
+      let startPoint = start;
+      let endPoint = end;
+      while (pairs.test(before) && pairs.lastIndex <= end) {
+        if (pairs.lastIndex <= start) startPoint--;
+        endPoint--;
+      }
+      payload.reading = { start: startPoint, end: endPoint, text: reading.slice(start, reading.length - suffix) };
     }
     return JSON.stringify(payload);
   }
 
-  async function persistLibraryEntry() {
+  function persistLibraryEntry(automatic = false) {
     const entry = result;
-    if (!entry || entry.saving || (entry.savedAt && !hasUnsavedLibraryChanges())) return;
-    if (entry.draftConflict && !window.confirm("语料库已有更新。确认用本机草稿覆盖当前文档？")) return;
+    if (!entry || (entry.savedAt && !hasUnsavedLibraryChanges())) return;
+    if (entry.saving) return entry.saving;
+    if (entry.draftConflict && (automatic || !window.confirm("语料库已有更新。确认用本机草稿覆盖当前文档？"))) return;
+    entry.saving = writeLibraryEntry(entry, automatic);
+    updateDocumentButtons();
+    return entry.saving;
+  }
+
+  function submitLibrarySave(entry, body) {
+    return requestJson(libraryURL(entry.id), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body,
+      keepalive: new Blob([body]).size <= 60000,
+    });
+  }
+
+  async function writeLibraryEntry(entry, automatic) {
     const reading = reader.markdown;
     const body = librarySaveBody(entry, reading);
-    entry.saving = true;
     entry.submitted = reading;
     entry.saveFailed = false;
     showStatus("video-save-status", "");
     rememberLibraryDraft(entry);
-    updateDocumentButtons();
     try {
-      const saved = await requestJson(libraryURL(entry.id), {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body,
-        keepalive: new Blob([body]).size <= 60000,
-      });
+      const saved = await submitLibrarySave(entry, body);
       entry.savedAt = saved.saved_at;
       entry.reading = reading;
       entry.submitted = null;
       entry.draftConflict = false;
-      if (result === entry) {
+      if (result === entry && !automatic) {
         const message = reader.markdown === reading ? "已保存到语料库" : "已保存提交时的内容，之后的修改仍在草稿中。";
         showToast(message, "success");
       }
@@ -493,7 +518,7 @@
       entry.saveFailed = true;
       if (result === entry) showStatus("video-save-status", error.message, true);
     } finally {
-      entry.saving = false;
+      entry.saving = null;
       if (result === entry) {
         rememberLibraryDraft(entry);
         updateDocumentButtons();
@@ -501,9 +526,47 @@
     }
   }
 
+  async function leaveDocument(url, language) {
+    const entry = result;
+    narration.suspend();
+    while (hasUnsavedLibraryChanges() && !entry.draftConflict) {
+      // A manual save can finish with edits still waiting in the editor.
+      await persistLibraryEntry(true);
+      if (result !== entry) return;
+      if (entry.saveFailed) {
+        if (entry.draftUnavailable || !window.confirm("保存失败，最新修改已暂存到本机。仍要离开文档吗？")) {
+          narration.resume();
+          return;
+        }
+        break;
+      }
+    }
+    if (language) setLearningLanguage(language);
+    window.location.assign(url);
+  }
+
+  function saveOnPageHide() {
+    if (!hasUnsavedLibraryChanges()) return;
+    if (!result.saving && !result.draftConflict) return persistLibraryEntry(true);
+    rememberLibraryDraft(result);
+    if (result.saving && result.submitted !== reader.markdown) {
+      // The page may be gone before the manual save returns its new revision.
+      const body = JSON.stringify({
+        reading: reader.markdown,
+        expected_saved_at: result.savedAt,
+        previous_submission: result.submitted,
+        update_only: true,
+      });
+      submitLibrarySave(result, body).catch(() => {
+        // The latest local draft will be restored on reopening.
+      });
+    }
+  }
+
   function showVersion(next) {
     version = next;
     const reading = version === "reading";
+    narration.sync(result, hasUnsavedLibraryChanges(), reading);
     $("video-reading").setAttribute("aria-pressed", String(reading));
     $("video-subtitles").setAttribute("aria-pressed", String(!reading));
     sendButton.hidden = !reading;
@@ -525,7 +588,7 @@
       reading: entry.documents.reading,
       originalReading: entry.documents.original_reading ?? entry.documents.reading,
       subtitles: entry.documents.subtitles,
-      saving: false,
+      saving: null,
       submitted: null,
       draftValue: null,
       draftUnavailable: false,
@@ -557,9 +620,12 @@
   }
 
   async function openSavedResult(id) {
+    const previous = result;
+    const previousText = reader.markdown;
     try {
       if (!id) throw new Error("此语料文档不存在或已删除。");
       const entry = await requestJson(libraryURL(id), { cache: "no-store" });
+      if (previous !== result || reader.markdown !== previousText) return;
       const language = entry.language || "en";
       if (language !== learningLanguage) {
         setLearningLanguage(language);
@@ -680,6 +746,7 @@
       restoringJobId = null;
       job = null;
       result = null;
+      narration.sync(null, false, false);
       version = "reading";
       pendingEditor = { view: "rich" };
       usingBilibili = remote;
@@ -865,7 +932,7 @@
   $("video-subtitles").addEventListener("click", () => showVersion("subtitles"));
 
   for (const button of [saveButton, readingSaveButton]) {
-    button.addEventListener("click", persistLibraryEntry);
+    button.addEventListener("click", () => persistLibraryEntry());
   }
 
   $("video-copy").addEventListener("click", async () => {
@@ -885,7 +952,7 @@
     downloadText(currentDocumentText(), `${result.title || "视频字幕"}-${version}.md`);
   });
 
-  async function saveLibraryCandidates(form) {
+  async function saveLibraryCandidates() {
     const dialog = $("video-anki-picker");
     const filter = $("video-anki-filter");
     const list = $("video-anki-candidates");
@@ -895,6 +962,9 @@
     const previous = $("video-anki-prev");
     const next = $("video-anki-next");
     const pickerURL = "/api/candidate-picker";
+    const { id, title, savedAt, reading } = result;
+    const markdown = reader.markdown;
+    const savedQuery = new URLSearchParams({ expected_saved_at: savedAt });
     const selected = new Set();
     const clear = $("video-anki-clear");
     let pickerId;
@@ -906,7 +976,6 @@
     let searchTimer;
     let opening;
     let closed = false;
-    form.set("language", learningLanguage);
 
     function updateControls() {
       summary.textContent = current ? `已选 ${selected.size} / ${current.total} 项` : "";
@@ -989,8 +1058,19 @@
       if (!savingSelection) closePicker(pickerId);
     }
 
+    async function createPicker() {
+      if (markdown === reading) {
+        const response = await fetch(libraryURL(id) + "/candidate-picker?" + savedQuery, { method: "POST" });
+        if (response.status !== 409) return (await AppCommon.requireSuccess(response)).json();
+      }
+      // Extract from the displayed revision, including unsaved marks or a restored draft.
+      const form = markdownForm(title || "视频字幕", markdown);
+      form.set("language", learningLanguage);
+      return requestJson(pickerURL, { method: "POST", body: form });
+    }
+
     function openPicker() {
-      opening ??= requestJson(pickerURL, { method: "POST", body: form })
+      opening ??= createPicker()
         .then((data) => {
           if (closed || !dialog.open) {
             closePicker(data.id);
@@ -1111,21 +1191,49 @@
   });
 
   window.addEventListener("beforeunload", (event) => {
+    if (hasUnsavedLibraryChanges()) rememberLibraryDraft(result);
     if (hasUnsavedLibraryChanges() && result.draftUnavailable) {
       event.preventDefault();
       event.returnValue = "";
     }
   });
+  window.addEventListener("pagehide", narration.suspend);
   if (savedId === undefined) {
     bindJobControls();
     restoreWorkspace();
     window.addEventListener("pagehide", rememberWorkspace);
   } else {
     openSavedResult(savedId);
+    document.addEventListener("click", (event) => {
+      if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey ||
+          event.shiftKey || event.altKey) return;
+      const link = event.target.closest("a[href]");
+      if (!link || link.target || link.hasAttribute("download") || link.origin !== location.origin) return;
+      if (link.pathname === location.pathname && link.search === location.search && link.hash) return;
+      narration.suspend();
+      if (!hasUnsavedLibraryChanges()) return;
+      event.preventDefault();
+      leaveDocument(link.href);
+    });
+    $("learning-language").addEventListener("change", (event) => {
+      if (!hasUnsavedLibraryChanges()) return;
+      event.stopImmediatePropagation();
+      const select = event.currentTarget;
+      const language = select.value;
+      select.value = learningLanguage;
+      leaveDocument(select.dataset.libraryUrl, language);
+    }, true);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden && hasUnsavedLibraryChanges()) rememberLibraryDraft(result);
+    });
+    window.addEventListener("pagehide", saveOnPageHide);
     window.addEventListener("pageshow", (event) => {
-      if (event.persisted && !hasUnsavedLibraryChanges()) {
+      if (event.persisted && !result?.draftUnavailable) {
         openSavedResult(savedId);
       }
     });
   }
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) narration.resume();
+  });
 })();

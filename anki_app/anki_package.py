@@ -18,6 +18,7 @@ from .audio_cache import AudioCache
 from .cards import Card
 from .deepseek import Voice
 from .languages import LANGUAGE_LABELS
+from .voicevox import CREDIT
 
 
 # Stable Anki identifiers allow subsequent exports to update the same notes and decks.
@@ -71,7 +72,7 @@ def export_package(
         if target not in decks:
             decks[target] = genanki.Deck(_deck_id(target), target)
 
-        status = cache.card_status(card, voice, include_example=include_example)
+        status, legacy = cache.lookup_card(card, voice, include_example=include_example)
         for kind, filename in status.items():
             path = cache.media_path(filename) if filename else None
             if path:
@@ -81,6 +82,8 @@ def export_package(
                 missing += 1
                 status[kind] = None
         front, back = render_card(card, entry_audio=status["entry"], example_audio=status.get("example"))
+        if language == "ja" and status["entry"] and "entry" not in legacy:
+            back += f'<div style="margin-top:12px; font-size:12px;">词条发音 · {CREDIT}</div>'
         decks[target].add_note(genanki.Note(
             model=models[language], fields=[front, back],
             guid=genanki.guid_for("anki-app", *card_identity(card)),
